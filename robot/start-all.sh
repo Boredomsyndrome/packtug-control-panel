@@ -1,6 +1,13 @@
 #!/usr/bin/env bash
 # start-all.sh — bring up EVERY robot function with one command
 # (S2000 / Jetson Orin Nano). Idempotent — safe to re-run any time.
+#
+# LEGACY (boot-persistent): this is the layout that installs crontab
+# `@reboot … start-all.sh` + watchdog lines and writes /tmp/*.log, i.e. it
+# SURVIVES a reboot. The default entrypoint is now ./start.sh — same units, run
+# out of tmpfs, nothing installed, `./start.sh check` proves it. Use this file
+# only on robots already installed that way (remove it: ./teardown.sh).
+#
 # Source of truth: repo robot/ folder; installed as ~/robotctl/start-all.sh
 # on the robot (tools/deploy_robot.py ships the whole robot/ tree).
 #

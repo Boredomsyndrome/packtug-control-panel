@@ -3,7 +3,9 @@
 Target: S200/S2000 brushless kit with onboard SBC (Jetson / Raspberry Pi /
 LubanCat) running the WHEELTEC ROS2 (Ubuntu 22.04 / Humble) image.
 
-**v3 architecture: the robot is a PURE CLIENT with ZERO INSTALLS.** The
+**v3 architecture: the robot is a PURE CLIENT with ZERO INSTALLS.** The current
+entrypoint honours that literally — see §5a, `bash robot/start.sh` runs the
+whole stack out of tmpfs and a reboot finds nothing left. The
 robot has no internet access and nothing gets installed on it: `client.py`
 runs on the Python 3 standard library alone (its WebSocket is hand-rolled
 over `socket`); `rclpy` / `cv2` are used from the WHEELTEC image as-is.
@@ -124,16 +126,11 @@ on Jetson) → `WEBCTL_CAM_MODE=ros` (with the camera launch running) or
 and `WEBCTL_SERVER` = `http://<laptop-ip-on-that-wifi>:8000`
 (hotspot mode → `http://10.42.0.1:8000`, router mode → its DHCP reservation).
 
-**Autostart without installing anything** (uses the touchscreen desktop):
-create `~/.config/autostart/wheeltec-robotctl.desktop`:
-
-```ini
-[Desktop Entry]
-Type=Application
-Name=wheeltec robotctl
-Exec=bash -lc 'exec bash ~/robotctl/run_client.sh >> /tmp/robotctl.log 2>&1'
-X-GNOME-Autostart-enabled=true
-```
+**"Autostart" is boot persistence — prefer §5a.** If you still want the
+touchscreen box to launch the client by itself, that file is the mechanism, and
+`start.sh check` will correctly report it as a remnant (`teardown.sh` removes
+it): `~/.config/autostart/wheeltec-robotctl.desktop` with
+`Exec=bash -lc 'exec bash ~/robotctl/run_client.sh >> /tmp/robotctl.log 2>&1'`.
 
 (Prefer systemd? An OPTIONAL unit with an env-file is in
 `robotctl/wheeltec-robotctl.service` — still zero packages, but it does
@@ -141,9 +138,56 @@ write to /etc. The base driver §4 should autostart similarly — the client
 retries forever, order doesn't matter.)
 
 **No rosbridge. No ROS ports exposed. Nothing installed. Nothing to
-port-forward or firewall.** The transport auto-negotiates: WebSocket when
+port-forward or firewall.** (§5a keeps even the token off the disk; this §5
+path keeps a code copy in `~/robotctl`, which survives a reboot.) The transport auto-negotiates: WebSocket when
 the server speaks ASGI (`backend/run_server.sh`), HTTP long-poll otherwise
 (`/api` and `/robotctl` are identical either way).
+
+## 5a. One-command start, zero trace (recommended)
+
+From the laptop, robot reachable over SSH:
+
+```bash
+bash tools/start_robot.sh start  wheeltec@<robot-ip>          # push to tmpfs + run
+bash tools/start_robot.sh start  --env-file ~/my-robot.env     # token tmpfs-only too
+bash tools/start_robot.sh status|logs|stop|check [target]
+```
+
+On the robot itself (`scp -r robot/ …` — the copy never has to stay):
+
+```bash
+bash robot/start.sh                  # base, LiDAR, ASTRA, D455 camera, client(+navd)
+bash robot/start.sh --arm-link eth0  # + UGREEN→arm link, THIS BOOT ONLY (no NM profile)
+bash robot/start.sh --watchdogs      # + in-process LiDAR/hub supervision (no cron)
+bash robot/stop.sh --purge           # stop everything, delete the run dir
+bash robot/start.sh check            # PASS/FAIL: is this machine reboot-clean?
+```
+
+| promise | how it is enforced, not just claimed |
+| --- | --- |
+| nothing starts at boot | no `systemctl enable`, no crontab write, no autostart file, no `nmcli connection add` — `python3 tools/check_ephemeral.py` fails the build if any appear in the start path |
+| nothing left on disk | code copy, `bin/*.sh` launchers, logs, pidfiles, ROS logs, maps and the client lock all live in `/run/user/<uid>/packtug` (tmpfs, deleted by the kernel) |
+| clean stop | one `setsid` session per unit + pidfiles → group SIGTERM, escalate to KILL; `client.py` zeroes `/cmd_vel` on SIGTERM |
+| regression-proof | `python3 tests/test_ephemeral_run.py` runs the real scripts against a fake robot root and asserts `$HOME` is byte-for-byte unchanged and `check` goes PASS |
+
+Legacy alternative (§5 below + §10): `start-all.sh` with crontab `@reboot`,
+`setup_camera_service.sh`, `setup_camera_watchdog.sh`, `setup_arm_link.sh`.
+That layout survives reboots; `robot/teardown.sh` removes it.
+
+**Clock / Tailscale (dead RTC).** The Orin's RTC has no battery: a cold boot
+can start in 2023/1970, so Tailscale rejects its certificates and the hub is
+unreachable even though the stack is up. `start.sh` warns when it detects this.
+Fix it with
+
+```bash
+sudo sntp -sS pool.ntp.org && sudo systemctl restart tailscaled
+```
+
+The robot used for this submission also has a one-shot
+`/etc/systemd/system/packtug-clock.service` (enabled) that runs the same
+`sntp` + `tailscaled` restart at boot. It is a system workaround for the dead
+RTC, not repo code and not installed by `start.sh`; `start.sh check` ignores it.
+
 
 ## 6. Camera (optional, per robot — and all sources come from the image)
 
@@ -257,23 +301,71 @@ Open `http://<laptop>:8000` in a browser:
 - **motors dead though UI says driving** → base driver (step 4) not running
   or MCU serial down: `ls -l /dev/wheeltec_controller*`.
 
-## 10. Factory recovery / reverting
+## 10. Robot-side footprint — and cleaning it up
 
-v3 robot-side footprint = one copied folder, one env file in `~/.config`,
-one autostart entry (optional), one NetworkManager profile change. Revert:
+> After an ephemeral start (§5a) this section is only history: `bash
+> robot/start.sh check` says PASS and a reboot erases everything. The table
+> below is what the *legacy* boot-persistent layout leaves behind — which is
+> what most robots seen so far actually have.
+
+| what | where | after reboot |
+| --- | --- | --- |
+| D455 MJPEG bridge | `/etc/systemd/system/packtug-camera.service` (enabled) + `~/camera_stream.py` | **starts itself**, restarts every 5 s on failure |
+| camera freshness timer | `/etc/systemd/system/packtug-camera-watchdog.{service,timer}` + `/usr/local/sbin/packtug-camera-watchdog` | **fires itself** (`OnBootSec=60`, every 30 s) |
+| robot stack launcher | `~/robotctl/` (the whole `robot/` tree) + crontab `@reboot … start-all.sh` | base + LiDAR + ASTRA + client **relaunched** |
+| resilience watchdogs | crontab `*/2 … watchdog_lidar.sh`, `*/5 … watchdog_vpn.sh` | **run themselves** |
+| optional client unit | `/etc/systemd/system/wheeltec-robotctl.service` + `/etc/wheeltec-robotctl.env` | only if you installed it |
+| desktop autostart | `~/.config/autostart/wheeltec-robotctl.desktop` | only if you created it |
+| config (user data) | `~/robotctl/robotctl.env`, `~/.config/wheeltec-robotctl.env` (600, holds the token) | the newer one is promoted to `~/.config/wheeltec-robotctl.env`; kept |
+| maps (user data) | `~/robotctl/maps/<name>.{pgm,yaml}` | moved to `~/.local/share/packtug/maps/` by `teardown.sh` |
+| deploy backups | `~/robotctl.bak-HHMMSS` — one per `deploy_robot.py` run | kept forever (now pruned to 2) |
+| single-instance lock | `~/robotctl/.robotctl.<id>.lock` | stale file, harmless (`flock` dies with the boot) |
+| generated nav params | `~/robotctl/nav_params/param_four_wheel_diff_bs.webctl.yaml` | kept |
+| logs | `/tmp/{base,lidar,astra,webctl-client,robotctl,nav_*,realsense_mode,watchdog_vpn,wdvpn.lastbounce,webctl-lidar-watchdog}.log`, `~/robotctl/webctl.log`, `~/.ros/log/*` | `/tmp` is **disk-backed** here → recent logs survive; `~/.ros/log` self-prunes to ~100 runs |
+| arm link profile | NetworkManager `arm-link` (169.254.200.1/16, 100M fd, autoconnect) | **re-applied** |
+| Wi-Fi client mode | STA profile autoconnect + factory AP profiles disabled | re-joins, hotspot stays off |
+
+One command audits or removes all of it — run **on the robot**:
 
 ```bash
-tmux kill-session -t robotctl                      # stop the client
-rm -f ~/.config/autostart/wheeltec-robotctl.desktop ~/.config/wheeltec-robotctl.env
-nmcli connection modify "<AP name>" connection.autoconnect yes   # hotspot back
-nmcli connection delete "<your wifi profile>"                     # optional
-# (only if you used the optional systemd unit:)
-sudo systemctl disable --now wheeltec-robotctl 2>/dev/null || true
+# From the repo (or ~/robotctl/teardown.sh on a legacy install):
+bash robot/teardown.sh --check          # read-only: what survives a reboot?
+bash robot/teardown.sh                  # remove services, cron, code, /tmp logs
+                                        #   moves maps -> ~/.local/share/packtug/maps
+                                        #   promotes the env/token to ~/.config/
+                                        #   deletes ~/robotctl; keeps arm-link, Wi-Fi
+bash robot/teardown.sh --wipe-data      # + maps and ~/robotctl/robotctl.env — irreversible
+sudo bash robot/teardown.sh --revert-network   # + delete arm-link, re-enable the hotspot
+```
+
+`--wipe-data` does not delete `~/.config/wheeltec-robotctl.env`; remove that
+file yourself if the token must not stay on the robot.
+
+Then verify the hard way: `sudo reboot` and re-check
+
+```bash
+systemctl list-unit-files 'packtug*' 'wheeltec-robotctl*'; crontab -l
+pgrep -af 'robotctl|camera_stream|start-all'; ls ~ ~/.local/share/packtug 2>/dev/null
+```
+
+Manual revert, unit by unit (what `teardown.sh` does under the hood):
+
+```bash
+sudo systemctl disable --now packtug-camera.service packtug-camera-watchdog.timer
+sudo rm -f /etc/systemd/system/packtug-* /usr/local/sbin/packtug-camera-watchdog
 sudo rm -f /etc/systemd/system/wheeltec-robotctl.service /etc/wheeltec-robotctl.env
+crontab -l | grep -vE 'start-all|stack_up|watchdog_(lidar|vpn)' | crontab -
+rm -f ~/.config/autostart/wheeltec-robotctl.desktop ~/camera_stream.py
+rm -rf ~/robotctl.bak-*                        # deploy backups
+# Prefer `bash robot/teardown.sh` — it moves maps/token out before removing the code.
+rm -rf ~/robotctl                              # code only; data was moved above
+nmcli connection delete arm-link               # only if the arm link is not needed
+nmcli connection modify "<AP name>" connection.autoconnect yes   # hotspot back
 ```
 
 Nothing was ever installed on the STM32; factory `teleop_twist_keyboard`
-still works to confirm the chassis is stock.
+still works to confirm the chassis is stock. `~/ws_astra` (colcon overlay for
+the ASTRA S) is third-party, not this repo's — remove it yourself if you want.
 
 ## Optional: drive over the internet later (home)
 

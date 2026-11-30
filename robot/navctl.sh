@@ -15,7 +15,11 @@
 # under -u and kills the shell); pkill patterns here can never match this
 # script's own cmdline (which is only "bash .../navctl.sh stop").
 WS="$HOME/wheeltec_ros2"
-NAVHOME="$HOME/robotctl"
+# WEBCTL_NAV_DIR lets an ephemeral run (robot/start.sh) keep everything
+# — maps, generated param copies, logs — inside a tmpfs dir. Default is the
+# deployed layout, so existing installs behave exactly as before.
+NAVHOME="${WEBCTL_NAV_DIR:-$HOME/robotctl}"
+LOGD="${PACKTUG_LOG_DIR:-/tmp}"
 MAPS="$NAVHOME/maps"
 ROS_SRC="/opt/ros/humble/setup.bash"
 NAVCTL_VERSION="v4.1.0"   # == repo VERSION (CS-I3); `navctl.sh version` reports it
@@ -41,7 +45,19 @@ FILTER_PARAMS="$NAVHOME/nav_params/laser_filter.yaml"
 # Frozen scope: cage velocity/footprint tuning is NOT included (awaits a
 # Comet cage-profile decision, see docs/MERGE plan §1.1 note).
 PARAM_COPY="$NAVHOME/nav_params/param_four_wheel_diff_bs.webctl.yaml"
-if [ -f "$PARAM" ]; then
+
+cmd="${1:-status}"
+[ $# -gt 0 ] && shift
+
+# A read-only verb (status/stop/version) must not create anything: an
+# ephemeral run (robot/start.sh) relies on that to leave zero trace. The
+# injected param copy is therefore rendered only when a stack needs it; an
+# already-rendered copy is still preferred.
+case "$cmd" in
+  stack-on) ;;
+  *) [ -f "$PARAM_COPY" ] && PARAM="$PARAM_COPY" ;;
+esac
+if [ "$cmd" = "stack-on" ] && [ -f "$PARAM" ]; then
   mkdir -p "$NAVHOME/nav_params"
   if python3 - "$PARAM" "$PARAM_COPY" "$NAVHOME" <<'PY'
 import os
@@ -67,12 +83,10 @@ PY
   fi
 fi
 
-cmd="$1"
-[ $# -gt 0 ] && shift
-
 source "$ROS_SRC" 2>/dev/null
 [ -f "$WS/install/setup.bash" ] && source "$WS/install/setup.bash" 2>/dev/null
-mkdir -p "$MAPS"
+# NB: no `mkdir -p "$MAPS"` here — creating it for `status`/`stop` would leave
+# a directory behind in an otherwise ephemeral run. map-save makes it itself.
 
 # v3.6.5 POST-MORTEM (do NOT reintroduce any FASTRTPS_DEFAULT_PROFILES_FILE):
 # a custom profile file — even a 'bigger SHM' one — partitions this robot's
@@ -110,15 +124,21 @@ ensure_tf() {
   # transform on LIVE /tf at 5 Hz, the path tf2_echo proved works. The
   # trailing 'webctl_navctl_tf' argv marker keeps ensure_tf's guard AND
   # navctl stop's pkill matching.
-  pgrep -f "webctl_tf_repeater|webctl_navctl_tf" >/dev/null || \
-  setsid bash -c "source $ROS_SRC && source $WS/install/setup.bash && exec python3 $NAVHOME/webctl_tf_repeater.py webctl_navctl_tf" >>/tmp/nav_tf.log 2>&1 </dev/null &
+  # if/then, NOT `pgrep || cmd &`: the `||` form backgrounds a subshell that
+  # inherits this script's stdout/stderr, so a manual `navctl.sh map-on` over
+  # SSH never sees EOF (the shell "hangs" after "mapping up"). The if-form
+  # backgrounds setsid itself, whose redirects are the only fds held.
+  if ! pgrep -f "webctl_tf_repeater|webctl_navctl_tf" >/dev/null; then
+    setsid bash -c "source $ROS_SRC && source $WS/install/setup.bash && exec python3 $NAVHOME/webctl_tf_repeater.py webctl_navctl_tf" >>"$LOGD/nav_tf.log" 2>&1 </dev/null &
+  fi
   # NOTE (verified 2026-11-09): the vendor mapper params set NO frame ids, so
   # publishes NO TF — we run robot_localization EKF ourselves (odometry-only:
   # the stock config wants /imu/data_raw which the base node never feeds on
   # this robot, and ships publish_tf:false). ~/robotctl/ekf_navctl.yaml =
   # vendor ekf_carto.yaml with imu0 stripped and publish_tf:true.
-  pgrep -f "webctl_navctl_ekf" >/dev/null || \
-  setsid bash -c "source $ROS_SRC && source $WS/install/setup.bash && exec ros2 run robot_localization ekf_node --ros-args -r __node:=webctl_navctl_ekf --params-file $NAVHOME/ekf_navctl.yaml -r /odometry/filtered:=odom_combined" >>/tmp/nav_ekf.log 2>&1 </dev/null &
+  if ! pgrep -f "webctl_navctl_ekf" >/dev/null; then
+    setsid bash -c "source $ROS_SRC && source $WS/install/setup.bash && exec ros2 run robot_localization ekf_node --ros-args -r __node:=webctl_navctl_ekf --params-file $NAVHOME/ekf_navctl.yaml -r /odometry/filtered:=odom_combined" >>"$LOGD/nav_ekf.log" 2>&1 </dev/null &
+  fi
   sleep 2
 }
 
@@ -129,9 +149,9 @@ ensure_filter() {
   # (box mask + RELIABLE republish + odom-timeline restamp, see its header).
   pgrep -f "[w]ebctl_scan_filter|[s]can_box_filter_node" >/dev/null && return 0
   [ -f "$NAVHOME/webctl_scan_filter.py" ] || { echo "WARN: no webctl_scan_filter.py — slam falls back to RAW /scan"; return 1; }
-  setsid bash -c "source $ROS_SRC && exec python3 $NAVHOME/webctl_scan_filter.py webctl_navctl_filter_marker" >/tmp/nav_filter.log 2>&1 </dev/null &
+  setsid bash -c "source $ROS_SRC && exec python3 $NAVHOME/webctl_scan_filter.py webctl_navctl_filter_marker" >"$LOGD/nav_filter.log" 2>&1 </dev/null &
   for t in $(seq 1 10); do sleep 1; pgrep -f "[w]ebctl_scan_filter" >/dev/null && break; done
-  pgrep -f "[w]ebctl_scan_filter" >/dev/null && echo "scan filter up (/scan -> /scan_filtered)" || echo "WARN: scan filter failed — tail /tmp/nav_filter.log"
+  pgrep -f "[w]ebctl_scan_filter" >/dev/null && echo "scan filter up (/scan -> /scan_filtered)" || echo "WARN: scan filter failed — tail "$LOGD/nav_filter.log""
 }
 
 case "$cmd" in
@@ -139,19 +159,20 @@ case "$cmd" in
     ensure_tf
     ensure_filter || true
     if proc "[a]sync_slam_toolbox_node"; then echo "mapping already up"; exit 0; fi
-    setsid bash -c "source $ROS_SRC && source $WS/install/setup.bash && exec ros2 run slam_toolbox async_slam_toolbox_node --ros-args --params-file $MAPPER --remap odom:=odom_combined" >/tmp/nav_map.log 2>&1 </dev/null &
+    setsid bash -c "source $ROS_SRC && source $WS/install/setup.bash && exec ros2 run slam_toolbox async_slam_toolbox_node --ros-args --params-file $MAPPER --remap odom:=odom_combined" >"$LOGD/nav_map.log" 2>&1 </dev/null &
     for t in $(seq 1 20); do sleep 1; proc "[a]sync_slam_toolbox_node" && break; done
     if proc "[a]sync_slam_toolbox_node"; then echo "mapping up"; else
-      echo "FAILED: slam_toolbox died at startup — tail /tmp/nav_map.log"; exit 1; fi
+      echo "FAILED: slam_toolbox died at startup — tail "$LOGD/nav_map.log""; exit 1; fi
     ;;
   map-save)
     name="${1:-room1}"
     proc "[a]sync_slam_toolbox_node" || proc "[m]ap_server" || { echo "FAILED: no live map publisher — start mapping or nav first"; exit 1; }
-    ros2 run nav2_map_server map_saver_cli -f "$MAPS/$name" >/tmp/nav_saver.log 2>&1
+    mkdir -p "$MAPS"
+    ros2 run nav2_map_server map_saver_cli -f "$MAPS/$name" >"$LOGD/nav_saver.log" 2>&1
     if [ -f "$MAPS/$name.pgm" ] && [ -f "$MAPS/$name.yaml" ]; then
       echo "saved $MAPS/$name"
     else
-      echo "FAILED[$NAVCTL_VERSION]: map_saver produced no files — tail /tmp/nav_saver.log"; exit 1
+      echo "FAILED[$NAVCTL_VERSION]: map_saver produced no files — tail "$LOGD/nav_saver.log""; exit 1
     fi
     ;;
   stack-on)
@@ -164,12 +185,12 @@ case "$cmd" in
     sleep 2
     # nice/ionice: the stack launch must not out-pollute the robotctl client
     # for CPU+disk (launch storm starved its ws keepalive → hub drops).
-    setsid nice -n 5 ionice -c3 bash -c "source $ROS_SRC && source $WS/install/setup.bash && exec ros2 launch wheeltec_nav2 bringup_launch.py slam:=False autostart:=true map:=$MAPS/$name.yaml params_file:=$PARAM" >/tmp/nav_stack.log 2>&1 </dev/null &
+    setsid nice -n 5 ionice -c3 bash -c "source $ROS_SRC && source $WS/install/setup.bash && exec ros2 launch wheeltec_nav2 bringup_launch.py slam:=False autostart:=true map:=$MAPS/$name.yaml params_file:=$PARAM" >"$LOGD/nav_stack.log" 2>&1 </dev/null &
     sleep 10
     if proc "[b]ringup_launch.py"; then
       echo "nav up (map=$name)"
     else
-      echo "FAILED: Nav2 launch died — tail /tmp/nav_stack.log"; exit 1
+      echo "FAILED: Nav2 launch died — tail "$LOGD/nav_stack.log""; exit 1
     fi
     ;;
   stop)

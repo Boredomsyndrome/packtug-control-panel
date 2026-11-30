@@ -113,10 +113,13 @@ class CameraProcess:
     competing color and depth streams.
     """
 
-    def __init__(self, rgb_profile: str, depth_profile: str, log_path: str = "/tmp/realsense_mode.log") -> None:
+    def __init__(self, rgb_profile: str, depth_profile: str, log_path=None) -> None:
         self.rgb_profile = rgb_profile
         self.depth_profile = depth_profile
-        self.log_path = log_path
+        # PACKTUG_LOG_DIR keeps this inside the ephemeral run dir.
+        self.log_path = (log_path or os.environ.get("PACKTUG_REALSENSE_LOG")
+                         or os.path.join(os.environ.get("PACKTUG_LOG_DIR", "/tmp"),
+                                        "realsense_mode.log"))
         self.mode: str | None = None
         self._proc: subprocess.Popen | None = None
         self._lock = threading.Lock()
@@ -389,6 +392,16 @@ def main() -> None:
         f"camera streams: mode={MANAGER.mode if MANAGER else 'external'} "
         f"http://0.0.0.0:{args.port}/stream and /depth"
     )
+    # SIGTERM is how start.sh stops this unit. Without a handler Python dies
+    # immediately and the realsense child (start_new_session=True) is orphaned,
+    # still holding /dev/video0; the next start then gets "Device or resource
+    # busy" and a second launch. Turn it into a normal unwind so the finally
+    # block can stop the child.
+    def _term(_signum, _frame):
+        raise SystemExit(0)
+
+    signal.signal(signal.SIGTERM, _term)
+    signal.signal(signal.SIGINT, _term)
     try:
         server.serve_forever()
     finally:

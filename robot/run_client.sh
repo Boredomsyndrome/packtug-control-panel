@@ -19,8 +19,17 @@ if [ -f "$ENV_FILE" ]; then
   set -a
   # tr -d '\r': env files edited on Windows / copied via USB carry CRLF,
   # which silently poisons values like "http://...:8000\r".
-  . <(tr -d '\r' <"$ENV_FILE") || echo "robotctl: WARNING: env file failed to source" >&2
+  # eval instead of `. <(tr ...)`: process substitution yields NOTHING on
+  # bash 3.2 (macOS) and some hardened shells — the env looked fine, the
+  # client started, and it died on "WEBCTL_ROBOT_ID is required". A silent
+  # empty environment is exactly the failure mode this launcher exists to avoid.
+  eval "$(tr -d '\r' <"$ENV_FILE")" || echo "robotctl: WARNING: env file failed to parse" >&2
   set +a
+  if [ -z "${WEBCTL_ROBOT_ID:-}" ] && grep -q '^[[:space:]]*WEBCTL_ROBOT_ID=' "$ENV_FILE"; then
+    echo "robotctl: FATAL: $ENV_FILE defines WEBCTL_ROBOT_ID but it did not" >&2
+    echo "           reach the environment — check the line for quotes/CRLF." >&2
+    exit 1
+  fi
 else
   echo "robotctl: no env file at $ENV_FILE — copy robot/robotctl.env.example"
   echo "          there (chmod 600) and fill in SERVER/ID/TOKEN. Trying anyway."

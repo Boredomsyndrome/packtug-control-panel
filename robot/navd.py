@@ -34,7 +34,9 @@ import time
 log = logging.getLogger("robotctl.navd")
 
 NAV_HOME = os.path.expanduser(os.getenv("WEBCTL_NAV_DIR", "~/robotctl"))
-MAPS_DIR = os.path.join(NAV_HOME, "maps")
+# WEBCTL_MAPS_DIR: an ephemeral run keeps maps in tmpfs too.
+MAPS_DIR = os.path.expanduser(os.getenv("WEBCTL_MAPS_DIR")
+                                or os.path.join(NAV_HOME, "maps"))
 NAVCTL = os.path.join(NAV_HOME, "navctl.sh")
 BASE_NAME = re.compile(r"^[A-Za-z0-9_-]{1,32}$")
 ACTIONS = {"map_on", "map_off", "map_save", "nav_on", "route",
@@ -162,6 +164,11 @@ class NavDaemon:
                 ok = self._navctl(["map-save", name], ok_mode=None,
                                   timeout=120)
             if ok:
+                # A failed map_saver_cli fallback from an earlier attempt must
+                # not keep the UI red after the cached-grid path succeeds.
+                with self.lock:
+                    if self.error and self.error.startswith("navctl map-save"):
+                        self.error = None
                 self._upload_map(name)
         elif action == "map_off":
             self._navctl(["stop"], ok_mode="off")

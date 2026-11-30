@@ -1,4 +1,4 @@
-# wheeltec-webctl — Setup Guide (zero → fleet driving)
+# PackTug control panel — Setup Guide (zero → fleet driving)
 
 > **Production deployments run the hub on a dedicated server, not the
 > laptop** — containerized via docker compose (see `docker.md`). uvicorn
@@ -6,6 +6,12 @@
 > wire reference: **`docs/API.md`**. Robot/browser reachability over
 > VPN/HTTPS: **`docs/ACCESS.md`**. The laptop-as-server flow below
 > remains valid as the LAN/dev workflow.
+
+> **Current default is ephemeral:** `README.md` → *Run the robot* and
+> `ROBOT_SETUP.md` §5a use `tools/start_robot.sh` / `robot/start.sh` (tmpfs,
+> nothing installed). The older persistent `~/packtug-control-panel` copy on
+> the robot described in §2 still works, but it survives reboots and must be
+> removed with `robot/teardown.sh`.
 
 One ordered procedure: laptop server first, robots second, verify, drive.
 Architecture background → `README.md`; exhaustive robot-side detail
@@ -30,14 +36,14 @@ hotspots always give the laptop `10.42.0.1`).
 ### 1.1 Install (once)
 
 ```bash
-cd ~/wheeltec-webctl
+cd ~/packtug-control-panel
 python3 -m venv .venv && source .venv/bin/activate
 pip install -r backend/requirements.txt
-cd frontend && npm ci && npm run build && cd ..        # node >= 18
-cp .env.example .env
+npm ci && npm run build                                # node >= 18
+cp .env.example .env.server && chmod 600 .env.server
 ```
 
-### 1.2 Register the fleet in `.env`
+### 1.2 Register the fleet in `.env.server`
 
 Generate one random token per robot:
 
@@ -46,7 +52,7 @@ python3 -c "import secrets; print(secrets.token_urlsafe(24))"
 ```
 
 ```ini
-# .env
+# .env.server
 WEBCTL_ROBOTS="s2000-1:<tokenA>,s2000-2:<tokenB>"   # id:token, comma-separated
 MAX_LIN=0.5            # m/s hard clamp (server-side, always)
 MAX_ROT=0.7            # rad/s hard clamp
@@ -106,16 +112,16 @@ often `dongguan`), then `ssh wheeltec@192.168.0.100`. Later visits:
 
 ```bash
 # copy the project onto the robot (from the laptop, over whichever link works)
-scp -r ~/wheeltec-webctl wheeltec@192.168.0.100:~/   # first time via AP
+scp -r ~/packtug-control-panel wheeltec@192.168.0.100:~/   # first time via AP
 # or, after it's on the LAN once:
 rsync -a --exclude .venv --exclude node_modules --exclude .logs \
-      ~/wheeltec-webctl/ wheeltec@<robot-ip>:~/wheeltec-webctl/
+      ~/packtug-control-panel/ wheeltec@<robot-ip>:~/packtug-control-panel/
 ```
 
 ### 2.3 Hotspot OFF → join the server WiFi (persists across reboots)
 
 ```bash
-cd ~/wheeltec-webctl
+cd ~/packtug-control-panel
 sudo bash robot/wifi_join.sh "<YOUR_SSID>" '<PSK>'
 ```
 
@@ -202,5 +208,5 @@ green before packing (README §C).
 
 * Robot side: `ROBOT_SETUP.md` §10 — one unit, one env file, one WiFi profile;
   STM32 never touched, stock `teleop_twist_keyboard` still works.
-* Server: `.env` is the only state; delete and re-copy `.env.example`.
+* Server: `.env.server` is the only secret state; delete and re-copy `.env.example`.
 * Old hotspot workflow kept for archaeology: git tag `v1-baseline`.

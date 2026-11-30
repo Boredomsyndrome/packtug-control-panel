@@ -89,6 +89,11 @@ def main():
     ts = datetime.datetime.now().strftime("%H%M%S")
     run(ssh, f"rm -rf ~/robotctl.bak-{ts} && cp -a ~/robotctl ~/robotctl.bak-{ts} 2>/dev/null; "
              f"mkdir -p ~/robotctl; echo backed-up")
+    # Prune: every deploy used to leave a full copy of ~/robotctl behind
+    # forever (~/robotctl.bak-HHMMSS) = permanent repo junk on the robot.
+    # Keep the 2 newest backups only.
+    run(ssh, "ls -1dt ~/robotctl.bak-* 2>/dev/null | tail -n +3 | "
+             "xargs -r rm -rf; echo backups-pruned", show=False)
     sftp = ssh.open_sftp()
     import glob
     n = 0

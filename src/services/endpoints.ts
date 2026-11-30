@@ -1,11 +1,11 @@
 /**
  * Integration surface — what the fused hub (:8090, single origin) actually
  * serves. v3.7/v3.8 layout, verified against backend/robot/api.py,
- * backend/webctl/asgi.py and backend/arm_server.py create_app():
+ * backend/webctl/asgi.py and backend/arm/arm_server.py create_app():
  *
  *   ONE process, ONE port. backend/webctl/asgi.py dispatches by path prefix:
  *   /api/arm|camera|vision|vehicle|health|docs|openapi.json → the arm/vision
- *   bridge (backend/arm_server.py, mounted in-process); everything else →
+ *   bridge (backend/arm/arm_server.py, mounted in-process); everything else →
  *   the robot-plane FastAPI app. WebSockets are raw-ASGI handlers.
  *
  *   - Robot plane      GET/POST /api/robot…  — browser-side, network-trusted
@@ -13,7 +13,7 @@
  *   - Ingestion plane  /robotctl/<id>/… + /ws/robotctl/<id> — robot→hub
  *                      uplink, per-robot Basic token. Not for integrators.
  *   - Arm/vision bridge live on the same origin (also runnable standalone:
- *                      `python backend/arm_server.py --port 8020`).
+ *                      `python backend/arm/arm_server.py --port 8020`).
  *   - Panel business rows (orders/agvs/zones/…) are still frontend MOCK;
  *                      set VITE_MOCK=false + VITE_API_BASE to wire them.
  */

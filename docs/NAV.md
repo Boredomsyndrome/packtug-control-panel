@@ -41,7 +41,7 @@ Waypoints: JSON file .data/waypoints.json (thread-safe atomic replace; no DB)
   flagged `frame`); ActionClient `/follow_waypoints`; `/initialpose` align;
   map upload after save. Dry-run complete (fake poses) for the harness.
 * `robot/navctl.sh` — subcommands `map-on | map-save <name> | stack-on
-  <mapname> [align_wp] | stop | status`. Sources ROS **without** `set -eu`
+  <mapname> | stop | status`. Sources ROS **without** `set -eu`
   (pitfall doc). `stop` kills `component_container_isolated` +
   `bringup_launch.py` + `async_slam_toolbox_node` (TERM, then -9).
 
@@ -50,6 +50,42 @@ the running stack_up units — lidar driver heap-aborts). We use its
 `bringup_launch.py` + `wheeltec_slam_toolbox` params directly instead.
 `online_async_launch.py` likewise re-includes base — run
 `ros2 run slam_toolbox async_slam_toolbox_node -p params_file:=<vendor yaml>`.
+
+## Obstacle avoidance — what `/follow_waypoints` actually does
+
+`/follow_waypoints` is Nav2's `nav2_waypoint_follower` action, not a custom
+driver. It walks the ordered `poses[]` and, for each one, calls the
+**`NavigateToPose`** action server (official docs:
+<https://docs.nav2.org/configuration/packages/configuring-waypoint-follower.html>;
+`NavigateToPose` is the action documented with obstacle avoidance and recovery
+behaviors: <https://api.nav2.org/actions/lyrical/>).
+`NavigateToPose` runs this repo's BT (`robot/nav_params/navigate_no_spin_backup.xml`),
+which plans with `planner_server` (Navfn, global costmap) and follows with
+`controller_server` (FollowPath, local costmap). Obstacle avoidance therefore
+comes from the Nav2 costmaps/planner/controller, not from `/follow_waypoints`
+itself:
+
+* `global_costmap`: `static_layer` + `obstacle_layer` + `inflation_layer`
+  (`inflation_radius: 0.45`);
+* `local_costmap`: `voxel_layer` + `inflation_layer` (3 x 3 m rolling window);
+* both obstacle sources subscribe to `/scan_filtered` (the rendered param copy
+  changes the vendor `/scan` to `/scan_filtered`; the LiDAR box mask removes
+  the towed cage);
+* the custom BT deliberately has **no spin/backup** recovery — only costmap
+  clears + `Wait` — so a blocked route fails/stops instead of spinning a cage.
+
+What this means for a submission demo: a route *does* avoid obstacles that are
+in the live costmaps, and a waypoint is "missed" (reported by
+`FollowWaypoints` when `stop_on_failure: false`) if the planner/controller
+cannot reach it. It is not a guarantee against unmapped/dynamic obstacles
+faster than the costmap update; keep the space clear and a hand on the stop.
+
+Live checks used on 2026-11-30: after `navctl.sh map-on` + `map-save`, the
+saved map was 161x221 cells; `stack-on` activated `amcl`, `planner_server`,
+`controller_server`, `bt_navigator`, `waypoint_follower`; `/follow_waypoints`
+and `/navigate_to_pose` were both present; `ros2 node info
+/local_costmap/local_costmap` showed the `/scan_filtered` subscription; and a
+one-waypoint route to the robot's current pose returned `route ended (ok)`.
 
 ## Wire protocol
 server→robot (inside existing cmd snapshot, both ws + http-fallback):

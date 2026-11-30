@@ -3,11 +3,13 @@
 Target: S200/S2000 brushless kit with onboard SBC (Jetson / Raspberry Pi /
 LubanCat) running the WHEELTEC ROS2 (Ubuntu 22.04 / Humble) image.
 
-**v3 architecture: the robot is a PURE CLIENT with ZERO INSTALLS.** The
+**v3 architecture: the robot is a PURE CLIENT with ZERO INSTALLS.** The current
+entrypoint honours that literally — see §5a, `bash robot/start.sh` runs the
+whole stack out of tmpfs and a reboot finds nothing left. The
 robot has no internet access and nothing gets installed on it: `client.py`
 runs on the Python 3 standard library alone (its WebSocket is hand-rolled
 over `socket`); `rclpy` / `cv2` are used from the WHEELTEC image as-is.
-The robot turns its factory hotspot OFF, joins the WiFi the control laptop
+The robot turns its factory hotspot OFF, joins the WiFi the server host
 lives on, and only dials OUT to the FastAPI hub (WebSocket primary, HTTP
 long-poll automatic fallback). No rosbridge, no listening ports, no
 per-robot IP juggling — and the fleet scales by adding registry entries.
@@ -16,17 +18,17 @@ per-robot IP juggling — and the fleet scales by adding registry entries.
  [S2000 chassis]──UART──[SBC: ROS2 + robotctl client]
                             │ WiFi STA (client), outbound HTTP only
         ════════════════════╪═══════════════════════════
- [robot #2 client] ──────── ╪ ──── [laptop: FastAPI hub :8090] ── browser
-                            └────────── (same WiFi / laptop hotspot)
+ [robot #2 client] ──────── ╪ ──── [server host: Docker hub :8090] ── browser
+                            └────────── (same WiFi / server-host hotspot)
 ```
 
 ## 0. What to bring
 
 - Robots (batteries charged!), 24 V charger(s)
-- Control laptop running the FastAPI hub (README.md)
-- The WiFi both use: a home/school router LAN, **or** the laptop's own
-  WiFi hotspot with no internet (recommended for school demos — nothing else
-  touches it; GNOME hotspots use subnet 10.42.0.0/24, laptop = 10.42.0.1)
+- Server host running the Docker FastAPI hub (README.md)
+- The LAN/Wi-Fi both use: a home/school router LAN, **or** the server host's
+  own WiFi hotspot with no internet (recommended for school demos — nothing else
+  touches it; GNOME hotspots use subnet 10.42.0.0/24, server = 10.42.0.1)
 - Monitor + keyboard (only to fix an SBC directly)
 
 ## 1. Power-on safety check
@@ -39,7 +41,7 @@ per-robot IP juggling — and the fleet scales by adding registry entries.
 
 Flip the power switch; wait ~60–90 s for the SBC. On first setup the factory
 hotspot is still on (SSID `WHEELTEC_CAR_…`, password per kit manual, commonly
-`dongguan`) — join it from the laptop **one last time** to run step 3.
+`dongguan`) — join it from a workstation **one last time** to run step 3.
 (If the SBC already joined your WiFi in a previous run, `ssh wheeltec@<its-new-IP>`
 instead, or check your router's client list / mDNS `wheeltec.local`.)
 
@@ -50,26 +52,26 @@ ssh wheeltec@192.168.0.100      # factory AP mode, last time
 ## 3. Hotspot OFF, join the server WiFi (once, persists across reboots)
 
 ```bash
-# copy the repo first if the robot has no copy yet:
-#   scp -r wheeltec-webctl wheeltec@192.168.0.100:~/
+# copy only robot/ first if the robot has no copy yet
+#   scp -r packtug-control-panel/robot wheeltec@192.168.0.100:~/packtug-control-panel/
 
-cd ~/wheeltec-webctl
+cd ~/packtug-control-panel
 sudo bash robot/wifi_join.sh <YOUR_SSID> '<PSK>' [wlan0]
 ```
 
 The script: connects as a station, marks that profile autoconnect with top
 priority, and disables every AP-mode NetworkManager profile (deleted never —
 revert with `nmcli connection modify "<AP name>" connection.autoconnect yes`).
-It prints the robot's new IP at the end. Verify from the laptop:
+It prints the robot's new IP at the end. Verify from the workstation:
 
 ```bash
 ping <robot-ip>          # reachable both ways now (robot = client on your LAN)
 ```
 
-> **No router at the demo?** Turn on the laptop's WiFi hotspot instead. The
-> robots join it like any WiFi; the server address is then always
-> `http://10.42.0.1:8000` (GNOME hotspot) — nothing needs internet.
-> **On a router LAN:** give the laptop a DHCP reservation so
+> **No router at the demo?** Turn on the server host's WiFi hotspot instead.
+> The robots join it like any WiFi; the server address is then always
+> `http://10.42.0.1:8090` (GNOME hotspot) — nothing needs internet.
+> **On a router LAN:** give the server host a DHCP reservation so
 > `WEBCTL_SERVER` never changes for any robot.
 
 ## 4. Check the ROS2 base driver (MCU bridge)
@@ -110,7 +112,7 @@ robotctl 3.0.0-stdlib starting (python 3.8.x, id=s2000-1)
 ... INFO robotctl: robotctl 3.0.0-stdlib client 's2000-1' -> http://... (transport=auto ...)
 ... INFO robotctl: initialising velocity sink (dry_run=False; first rclpy start ...
 ... INFO robotctl: rclpy: initialising node 'webctl_robot_client' (DDS discovery ...
-... INFO robotctl: websocket up -> ws://192.168.50.50:8000/ws/robotctl/s2000-1
+... INFO robotctl: websocket up -> ws://<server-lan-ip>:8090/ws/robotctl/s2000-1
 ... INFO robotctl: camera: resolving source (mode=auto)... (then ros/cv2 attempts)
 ```
 
@@ -121,19 +123,14 @@ on Jetson) → `WEBCTL_CAM_MODE=ros` (with the camera launch running) or
 
 `~/.config/wheeltec-robotctl.env` per robot: `WEBCTL_ROBOT_ID` +
 `WEBCTL_ROBOT_TOKEN` must match one `WEBCTL_ROBOTS` entry on the server,
-and `WEBCTL_SERVER` = `http://<laptop-ip-on-that-wifi>:8000`
-(hotspot mode → `http://10.42.0.1:8000`, router mode → its DHCP reservation).
+and `WEBCTL_SERVER` = `http://<server-lan-ip>:8090`
+(hotspot mode → `http://10.42.0.1:8090`, router mode → its DHCP reservation).
 
-**Autostart without installing anything** (uses the touchscreen desktop):
-create `~/.config/autostart/wheeltec-robotctl.desktop`:
-
-```ini
-[Desktop Entry]
-Type=Application
-Name=wheeltec robotctl
-Exec=bash -lc 'exec bash ~/robotctl/run_client.sh >> /tmp/robotctl.log 2>&1'
-X-GNOME-Autostart-enabled=true
-```
+**"Autostart" is boot persistence — prefer §5a.** If you still want the
+touchscreen box to launch the client by itself, that file is the mechanism, and
+`start.sh check` will correctly report it as a remnant (`teardown.sh` removes
+it): `~/.config/autostart/wheeltec-robotctl.desktop` with
+`Exec=bash -lc 'exec bash ~/robotctl/run_client.sh >> /tmp/robotctl.log 2>&1'`.
 
 (Prefer systemd? An OPTIONAL unit with an env-file is in
 `robotctl/wheeltec-robotctl.service` — still zero packages, but it does
@@ -141,9 +138,59 @@ write to /etc. The base driver §4 should autostart similarly — the client
 retries forever, order doesn't matter.)
 
 **No rosbridge. No ROS ports exposed. Nothing installed. Nothing to
-port-forward or firewall.** The transport auto-negotiates: WebSocket when
+port-forward or firewall.** (§5a keeps even the token off the disk; this §5
+path keeps a code copy in `~/robotctl`, which survives a reboot.) The transport auto-negotiates: WebSocket when
 the server speaks ASGI (`backend/run_server.sh`), HTTP long-poll otherwise
 (`/api` and `/robotctl` are identical either way).
+
+## 5a. One-command start, zero trace (recommended)
+
+From a workstation, robot reachable over SSH:
+
+```bash
+bash tools/start_robot.sh start  wheeltec@<robot-ip>          # push to tmpfs + run
+bash tools/start_robot.sh start  --env-file ~/my-robot.env     # token tmpfs-only too
+bash tools/start_robot.sh status|logs|stop|check [target]
+```
+
+On the robot itself (`scp -r robot/ …` — the copy never has to stay):
+
+```bash
+bash robot/start.sh                  # base, LiDAR, ASTRA, D455 camera, client(+navd)
+bash robot/start.sh --nav            # + SLAM mapping, autonomy ready
+bash robot/start.sh --arm-link eth0  # + UGREEN→arm link, THIS BOOT ONLY (no NM profile)
+bash robot/start.sh --watchdogs      # + in-process LiDAR/hub supervision (no cron)
+bash robot/stop.sh --purge           # stop everything, delete the run dir
+bash robot/start.sh check            # PASS/FAIL: is this machine reboot-clean?
+```
+
+> These promises cover the footprint `start.sh` manages. A whole-repo copy
+> placed on the robot (e.g. `~/Desktop/packtug-control-panel`) is persistent
+> and outside the run dir; `start.sh check`/`teardown.sh` do not remove it.
+
+| promise | how it is enforced, not just claimed |
+| --- | --- |
+| nothing from start.sh starts at boot | no `systemctl enable`, no crontab write, no autostart file, no `nmcli connection add` — `python3 tools/check_ephemeral.py` fails the build if any appear in the start path. The separate `packtug-clock.service` (dead RTC) is a system workaround, not installed by start.sh |
+| nothing left on disk from the run | code copy, `bin/*.sh` launchers, logs, pidfiles, ROS logs, maps and the client lock all live in `/run/user/<uid>/packtug` (tmpfs, deleted by the kernel); a manual copy elsewhere is outside this promise |
+| clean stop | one `setsid` session per unit + pidfiles → group SIGTERM, escalate to KILL; `client.py` zeroes `/cmd_vel` on SIGTERM |
+| regression-proof | `python3 tests/test_ephemeral_run.py` runs the real scripts against a fake robot root and asserts `$HOME` is byte-for-byte unchanged and `check` goes PASS |
+
+Legacy alternative (§5 below + §10): `start-all.sh` with crontab `@reboot`,
+`setup_camera_service.sh`, `setup_camera_watchdog.sh`, `setup_arm_link.sh`.
+That layout survives reboots; `robot/teardown.sh` removes it.
+
+**Clock (dead RTC).** The Orin's RTC has no battery: a cold boot can start in
+2023/1970, so ROS timestamps and logs are wrong. It does not block a LAN
+connection. Set it with
+
+```bash
+sudo sntp -sS pool.ntp.org
+```
+
+A one-shot time service may be installed on a robot; it is a system workaround
+for the dead RTC, not repo code and not installed by `start.sh`. `start.sh
+check` ignores it.
+
 
 ## 6. Camera (optional, per robot — and all sources come from the image)
 
@@ -196,18 +243,17 @@ permission / `ls -l /dev/wheeltec_lidar`).
 | serials | 3× CH343: `/dev/wheeltec_controller` = MCU base @115200 (launch `base_serial.launch.py`, publishes `/PowerVoltage` `/odom`), `/dev/wheeltec_lidar` = **LSLidar M10P** (±120° FOV), `/dev/wheeltec_mic` |
 | tmux | NOT installed — use nohup (`robot/start-all.sh` handles all of it; crontab `@reboot` keeps the stack up: base + lidar + webctl client, idempotent). Vendor `lslidar_driver_node` also **crashes at runtime** (observed -6 heap-abort and -11 SIGSEGV while streaming) → `robot/watchdog_lidar.sh` on `*/2 * * * *` cron revives it; the webctl client self-heals once `/scan` returns |
 | camera | **NO working camera.** CSI: no IMX219 module electrically present — driver bind on both CSI ports i2c-probes with `-121` (both `rbpcv2_imx219_a/c` nodes exist but nothing answers; the vendor DT enables them by default). USB: an **Orbbec ASTRA S** (2bc5:0402) is plugged in but exposes only Vendor-Specific/OpenNI interfaces (no UVC → no /dev/video) and the vendor `ros2_astra_camera` pkg does NOT support model S (only DaBai/Gemini). Any UVC webcam plugged in → /dev/video0 → stack_up + client auto-discovery light it up with zero changes. Earlier "CSI works" belief was WRONG — past frames were the client's synthetic test pattern. |
-| VPN | robot is the hwdsl2 client: tunnel iface `ppp0` = 192.168.42.11 → server at 192.168.42.1:8090 (`~/robotctl/robotctl.env`) |
 
 ## 7. Server + first drive
 
-Server (laptop): see README.md §A. Then on the robot:
+Docker server: see README.md. Then on the robot:
 
 ```bash
-curl -su "$WEBCTL_ROBOT_ID:$WEBCTL_ROBOT_TOKEN" http://<server>:8000/robotctl/<id>/cmd?wait=0
+curl -su "$WEBCTL_ROBOT_ID:$WEBCTL_ROBOT_TOKEN" http://<server-lan-ip>:8090/robotctl/<id>/cmd?wait=0
 # {"ok": true, "vx": 0.0, ...} proves the robot reaches the server
 ```
 
-Open `http://<laptop>:8000` in a browser:
+Open `http://<server-lan-ip>:8090` in a browser:
 1. A chip per robot lights green within ~2 s of its client reaching the
    server (poll cadence 0.4 s).
 2. Pick a robot → battery voltage shows → wheels in the air → tap ▲.
@@ -223,7 +269,7 @@ Open `http://<laptop>:8000` in a browser:
 - [ ] All batteries ≥ 25 V; e-stops reachable at the table
 - [ ] Each robot: chip green on the page, battery shown, drive 30 s, stop <1 s
 - [ ] Laptop = the only machine running the server (flock kills doubles)
-- [ ] `integration_test.py` green on the laptop before packing
+- [ ] `integration_test.py` green on the server host before packing
 - [ ] Robot autostart verified (power-cycle robot → chip greens by itself ≤90 s)
 - [ ] Laptop hotspot on (or router LAN confirmed), server URL known
 
@@ -247,7 +293,7 @@ Open `http://<laptop>:8000` in a browser:
   is live; `ws down ... — using HTTP fallback` means the server has no ASGI
   running (still fully drivable, just higher video latency).
 - **robot joined but no IP** → router DHCP full / captive portal: school WiFi
-  with captive portals is NOT supported (as before); laptop hotspot is.
+  with captive portals is NOT supported (as before); a server-host hotspot is.
 - **hotspot came back after reboot** → an AP profile still has
   `connection.autoconnect yes`: rerun `robot/wifi_join.sh`.
 - **moves then stops after ~1 s while holding a button** → your browser tab
@@ -257,37 +303,77 @@ Open `http://<laptop>:8000` in a browser:
 - **motors dead though UI says driving** → base driver (step 4) not running
   or MCU serial down: `ls -l /dev/wheeltec_controller*`.
 
-## 10. Factory recovery / reverting
+## 10. Robot-side footprint — and cleaning it up
 
-v3 robot-side footprint = one copied folder, one env file in `~/.config`,
-one autostart entry (optional), one NetworkManager profile change. Revert:
+> After an ephemeral start (§5a) this section is only history for the
+> footprint `start.sh` manages: `bash robot/start.sh check` says PASS and a
+> reboot erases that run dir. A manual repo copy elsewhere (e.g.
+> `~/Desktop/packtug-control-panel`) is not scanned or removed; delete it
+> separately if you need a repo-free robot. The table below is what the
+> *legacy* boot-persistent layout leaves behind — which is what most robots
+> seen so far actually have.
+
+| what | where | after reboot |
+| --- | --- | --- |
+| D455 MJPEG bridge | `/etc/systemd/system/packtug-camera.service` (enabled) + `~/camera_stream.py` | **starts itself**, restarts every 5 s on failure |
+| camera freshness timer | `/etc/systemd/system/packtug-camera-watchdog.{service,timer}` + `/usr/local/sbin/packtug-camera-watchdog` | **fires itself** (`OnBootSec=60`, every 30 s) |
+| robot stack launcher | `~/robotctl/` (the whole `robot/` tree) + crontab `@reboot … start-all.sh` | base + LiDAR + ASTRA + client **relaunched** |
+| resilience watchdogs | crontab `*/2 … watchdog_lidar.sh`, `*/5 … watchdog_vpn.sh` | **run themselves** |
+| optional client unit | `/etc/systemd/system/wheeltec-robotctl.service` + `/etc/wheeltec-robotctl.env` | only if you installed it |
+| desktop autostart | `~/.config/autostart/wheeltec-robotctl.desktop` | only if you created it |
+| config (user data) | `~/robotctl/robotctl.env`, `~/.config/wheeltec-robotctl.env` (600, holds the token) | the newer one is promoted to `~/.config/wheeltec-robotctl.env`; kept |
+| maps (user data) | `~/robotctl/maps/<name>.{pgm,yaml}` | moved to `~/.local/share/packtug/maps/` by `teardown.sh` |
+| deploy backups | `~/robotctl.bak-HHMMSS` — one per `deploy_robot.py` run | kept forever (now pruned to 2) |
+| single-instance lock | `~/robotctl/.robotctl.<id>.lock` | stale file, harmless (`flock` dies with the boot) |
+| generated nav params | `~/robotctl/nav_params/param_four_wheel_diff_bs.webctl.yaml` | kept |
+| logs | `/tmp/{base,lidar,astra,webctl-client,robotctl,nav_*,realsense_mode,watchdog_vpn,wdvpn.lastbounce,webctl-lidar-watchdog}.log`, `~/robotctl/webctl.log`, `~/.ros/log/*` | `/tmp` is **disk-backed** here → recent logs survive; `~/.ros/log` self-prunes to ~100 runs |
+| arm link profile | NetworkManager `arm-link` (169.254.200.1/16, 100M fd, autoconnect) | **re-applied** |
+| Wi-Fi client mode | STA profile autoconnect + factory AP profiles disabled | re-joins, hotspot stays off |
+
+One command audits or removes all of it — run **on the robot**:
 
 ```bash
-tmux kill-session -t robotctl                      # stop the client
-rm -f ~/.config/autostart/wheeltec-robotctl.desktop ~/.config/wheeltec-robotctl.env
-nmcli connection modify "<AP name>" connection.autoconnect yes   # hotspot back
-nmcli connection delete "<your wifi profile>"                     # optional
-# (only if you used the optional systemd unit:)
-sudo systemctl disable --now wheeltec-robotctl 2>/dev/null || true
+# From the repo (or ~/robotctl/teardown.sh on a legacy install):
+bash robot/teardown.sh --check          # read-only: what survives a reboot?
+bash robot/teardown.sh                  # remove services, cron, code, /tmp logs
+                                        #   moves maps -> ~/.local/share/packtug/maps
+                                        #   promotes the env/token to ~/.config/
+                                        #   deletes ~/robotctl; keeps arm-link, Wi-Fi
+bash robot/teardown.sh --wipe-data      # + maps and ~/robotctl/robotctl.env — irreversible
+sudo bash robot/teardown.sh --revert-network   # + delete arm-link, re-enable the hotspot
+```
+
+`--wipe-data` does not delete `~/.config/wheeltec-robotctl.env`; remove that
+file yourself if the token must not stay on the robot.
+
+Then verify the hard way: `sudo reboot` and re-check
+
+```bash
+systemctl list-unit-files 'packtug*' 'wheeltec-robotctl*'; crontab -l
+pgrep -af 'robotctl|camera_stream|start-all'; ls ~ ~/.local/share/packtug 2>/dev/null
+```
+
+Manual revert, unit by unit (what `teardown.sh` does under the hood):
+
+```bash
+sudo systemctl disable --now packtug-camera.service packtug-camera-watchdog.timer
+sudo rm -f /etc/systemd/system/packtug-* /usr/local/sbin/packtug-camera-watchdog
 sudo rm -f /etc/systemd/system/wheeltec-robotctl.service /etc/wheeltec-robotctl.env
+crontab -l | grep -vE 'start-all|stack_up|watchdog_(lidar|vpn)' | crontab -
+rm -f ~/.config/autostart/wheeltec-robotctl.desktop ~/camera_stream.py
+rm -rf ~/robotctl.bak-*                        # deploy backups
+# Prefer `bash robot/teardown.sh` — it moves maps/token out before removing the code.
+rm -rf ~/robotctl                              # code only; data was moved above
+nmcli connection delete arm-link               # only if the arm link is not needed
+nmcli connection modify "<AP name>" connection.autoconnect yes   # hotspot back
 ```
 
 Nothing was ever installed on the STM32; factory `teleop_twist_keyboard`
-still works to confirm the chassis is stock.
+still works to confirm the chassis is stock. `~/ws_astra` (colcon overlay for
+the ASTRA S) is third-party, not this repo's — remove it yourself if you want.
 
-## Optional: drive over the internet later (home)
+## Remote/internet access
 
-The hub runs on the server under docker compose (see `docker.md`); connect
-the robot with Tailscale (recommended — `docs/ACCESS.md` option A) and set
-in `~/.config/wheeltec-robotctl.env`:
-
-```
-WEBCTL_SERVER=http://<server-tailscale-ip>:8090
-```
-
-or the HTTPS edge once Caddy :8443 exists (ACCESS.md option B):
-`WEBCTL_SERVER=https://<your-domain>:8443`. Remember the
-`ALLOWED_HOSTS` + server-restart step after any IP change. Robots still
-dial out; still zero exposed robot ports. Keep clamps and watchdogs —
-and expect 100–300 ms latency on cellular: crawl speed only.
-Endpoints and robot-side wire protocol: `docs/API.md`.
+Out of scope: this guide supports the Docker server and robots on the **same
+LAN/Wi-Fi** only. Do not expose port 8090 to the internet. Endpoints and the
+robot-side wire protocol: `docs/API.md`.

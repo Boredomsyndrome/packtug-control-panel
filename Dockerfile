@@ -1,3 +1,26 @@
+# syntax=docker/dockerfile:1
+
+# ---------------------------------------------------------------------------
+# Stage 1 — build the React/Vite panel. dist/ is gitignored, so the image
+# cannot rely on a host-built copy; this stage makes `docker compose up
+# --build` the only command needed on a Docker host.
+# ---------------------------------------------------------------------------
+FROM node:22-slim AS web
+
+WORKDIR /web
+
+# deps first for layer caching
+COPY package.json package-lock.json ./
+RUN npm ci
+
+COPY index.html vite.config.ts tsconfig.json tsconfig.app.json tsconfig.node.json ./
+COPY src ./src
+RUN npm run build
+
+# ---------------------------------------------------------------------------
+# Stage 2 — the fused FastAPI hub (robot plane + arm/vision bridge + SPA).
+# robot/ is NOT copied: the robot is never containerized.
+# ---------------------------------------------------------------------------
 FROM python:3.14-slim
 
 LABEL org.opencontainers.image.title="packtug webctl hub" \
@@ -16,12 +39,11 @@ RUN apt-get update \
 COPY backend/requirements.txt /app/backend/requirements.txt
 RUN pip install -r /app/backend/requirements.txt
 
-# the app: ONE FastAPI backend (robot plane + arm/vision bridge) + BUILT
-# frontend (dist/ is gitignored — run `npm run build` before docker build;
-# see docker.md). robot/ is NOT in the image: the robot is never containerized.
+# the app: ONE FastAPI backend (robot plane + arm/vision bridge) + the
+# frontend built in stage 1.
 COPY VERSION /app/VERSION
 COPY backend/ /app/backend/
-COPY dist/ /app/dist/
+COPY --from=web /web/dist /app/dist
 
 # waypoints + lock live outside the image
 ENV WEBCTL_DATA_DIR=/data

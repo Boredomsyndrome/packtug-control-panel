@@ -8,7 +8,7 @@ from fastapi import HTTPException
 import pathlib, sys
 sys.path.insert(0, str(pathlib.Path(__file__).resolve().parents[1] / "backend"))
 
-from arm_server import (
+from arm.arm_server import (
     _detect_qr_roi,
     _estimate_charuco_camera_pose,
     _estimate_qr_camera_pose,
@@ -79,7 +79,7 @@ class EyeInHandTests(unittest.TestCase):
         h, w = image.shape[:2]
         camera = np.asarray([[2500, 0, w / 2], [0, 2500, h / 2], [0, 0, 1]])
         with patch(
-            "arm_server._camera_intrinsics",
+            "arm.arm_server._camera_intrinsics",
             return_value=(camera, np.zeros((5, 1))),
         ):
             result = _estimate_charuco_camera_pose(image)
@@ -103,7 +103,7 @@ class EyeInHandTests(unittest.TestCase):
             {"x": float(x), "y": float(y)} for x, y in image_points.reshape(4, 2)
         ]
         with patch(
-            "arm_server._camera_intrinsics", return_value=(camera, distortion)
+            "arm.arm_server._camera_intrinsics", return_value=(camera, distortion)
         ):
             result = _estimate_qr_camera_pose(corners, 640, 480)
         np.testing.assert_allclose(result["rvec"], expected_rvec, atol=1e-6)

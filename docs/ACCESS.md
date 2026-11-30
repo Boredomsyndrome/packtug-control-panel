@@ -1,96 +1,76 @@
-# Getting robots & browsers to the server
+# LAN access — server and robot
 
-The server binds `0.0.0.0:8090` (LAN address `<server-ip>`).
-The robot currently lives on a different LAN segment (`192.168.0.x`) and
-NAT/firewalls mean it can reach the *internet* but not the server
-directly. Three ways in — **A0 (already installed, start here)**; A is a
-modern alternative; B is for browser access without a VPN client:
+This project supports one topology: the **Docker server and the robots on the
+same LAN / Wi-Fi**. Everything runs locally; no internet-facing proxy or
+certificate is required.
 
-## Option A0 — the EXISTING IPsec VPN (already live on this box)
+The container publishes `0.0.0.0:8090`; the browser uses
+`http://<server-lan-ip>:8090/` and each robot uses
+`WEBCTL_SERVER=http://<server-lan-ip>:8090`.
 
-strongSwan + xl2tpd are running (`~/vpn/vpn.sh`, hwdsl2-style):
+## 1. Server (Docker)
 
-| transport | robot gets | reach server at |
-|---|---|---|
-| L2TP/IPsec (UDP 500/4500/1701) | pool `192.168.42.10-250` | **`192.168.42.1`** |
-| IKEv2 EAP (UDP 500/4500) | pool `192.168.43.10-250` | **`192.168.43.1`** |
-
-Both addresses are already in `.env` `ALLOWED_HOSTS` (verified 200 + full
-E2E). So the robot recipe is:
-
-1. Manage users with `~/vpn/add_vpn_user.sh '<user>' '<pass>'`
-   (IKEv2/L2TP creds live in the IPsec secrets files; PSK too).
-2. On the Jetson create an **L2TP/IPsec** (simplest via
-   `nm-connection-editor`) or IKEv2 profile: gateway = the server's
-   **public** address (DuckDNS IP), PSK + user/pass from step 1.
-3. Robot env: `WEBCTL_SERVER=http://192.168.42.1:8090`
-   (or `192.168.43.1` on IKEv2).
-4. Router must forward **UDP 500, 4500, 1701 + ESP(proto 50)** to
-   `<server-ip>` — verify the forward targets the server's current LAN
-   address (a stale lease/old address looks exactly like an auth timeout).
-5. While debugging, watch from this box: `journalctl -u xl2tpd -f` and
-   `sudo ipsec statusall` — an established SA appears as `ipsec0`/`ppp0`
-   with the tunnel IPs; nothing shows while no client is connected
-   (that is normal — `192.168.42.1` is a *tunnel-side* address, not a
-   domain or an idle interface).
-
-## Option A — Tailscale VPN (alternative, ~5 min per machine)
+Install Docker Engine + Compose v2 (Docker Desktop, or
+`curl -fsSL https://get.docker.com | sh` on Linux), then from the repo:
 
 ```bash
-# ON THE SERVER (root)
-curl -fsSL https://tailscale.com/install.sh | sh
-sudo tailscale up            # opens a login URL; sign into your tailnet
-tailscale ip -4              # note the 100.x.y.z address
-
-# ON THE ROBOT (Jetson, has internet now)
-curl -fsSL https://tailscale.com/install.sh | sh
-sudo tailscale up
-tailscale ping <server-tailscale-ip>   # must answer before continuing
+cp .env.example .env.server && chmod 600 .env.server
+# edit WEBCTL_ROBOTS="<robot-id>:<token>"
+docker compose up -d --build
+docker compose ps
 ```
 
-Then:
-1. the server `.env`: append the **robot's** 100.x IP to `ALLOWED_HOSTS`
-   (and your laptop's if you browse via tailscale too), then
-   `tmux kill-session -t webctl` + relaunch (see docs/API.md §5).
-2. Robot env (`~/.config/wheeltec-robotctl.env`):
-   `WEBCTL_SERVER=http://<server-tailscale-ip>:8090`
-   Traffic is WireGuard-encrypted end-to-end, so plain http:// over the
-   tailnet is fine — no cert hassle.
-3. Browser: install Tailscale on the laptop and open
-   `http://<server-tailscale-ip>:8090` straight away.
-
-## Option B — HTTPS via DuckDNS + Caddy (for real WAN without a VPN client)
-
-Caddy is not yet installed here; run as root:
+Find the server's LAN address and confirm the port is reachable:
 
 ```bash
-sudo apt install -y caddy
-sudo mkdir -p /etc/letsencrypt
-sudo tee /etc/letsencrypt/duckdns.ini >/dev/null <<'EOF'
-dns_duckdns_token=YOUR_DUCKDNS_TOKEN
-EOF
-sudo chmod 600 /etc/letsencrypt/duckdns.ini
-sudo pip3 install certbot-dns-duckdns --break-system-packages
-sudo certbot certonly -a dns-duckdns \
-  --dns-duckdns-credentials /etc/letsencrypt/duckdns.ini \
-  -d <your-domain>
-sudo tee /etc/letsencrypt/renewal-hooks/deploy/reload-caddy.sh >/dev/null <<'EOF'
-#!/bin/bash
-systemctl reload caddy
-EOF
-sudo chmod +x /etc/letsencrypt/renewal-hooks/deploy/reload-caddy.sh
-sudo cp ~/wheeltec-webctl/deploy/Caddyfile.example /etc/caddy/Caddyfile
-sudo systemctl enable --now caddy && sudo caddy reload
+ip -4 addr show | grep 'inet '
+# or: hostname -I
+curl -s http://127.0.0.1:8090/api/health
 ```
 
-Router: forward external **8443 → <server-ip>:8443**. Then
-`https://<your-domain>:8443` serves everything (Caddy proxies
-http→8090 and handles WebSocket upgrades automatically). Add
-`<your-domain>` to `ALLOWED_HOSTS` (already in `.env`).
-Robot uses the same https URL as `WEBCTL_SERVER` — always use https here,
-the robot token rides in Basic auth.
+If a host firewall is enabled, allow TCP 8090 from the LAN, e.g.
+`sudo ufw allow 8090/tcp`. Do not expose 8090 to the public internet.
 
-DNS-01 (certbot above) means ports 80/443 stay untouched — no conflict
-with whatever else owns them on the box. Extra sub-subdomains of the same
-domain resolve to the same IP, so `webctl.<your-domain>` also works if
-you later split services.
+## 2. Robot
+
+Put the robot on the same LAN/Wi-Fi. Copy the `robot/` folder to the robot
+(or use `tools/start_robot.sh` from a workstation), then set the server URL:
+
+```ini
+# ~/.config/wheeltec-robotctl.env  (chmod 600)
+WEBCTL_SERVER=http://<server-lan-ip>:8090
+WEBCTL_ROBOT_ID=<robot-id>
+WEBCTL_ROBOT_TOKEN=<token>
+WEBCTL_NAV=1
+```
+
+Test reachability from the robot:
+
+```bash
+curl -s http://<server-lan-ip>:8090/api/health
+```
+
+Start the robot stack from the repo copy on the robot:
+
+```bash
+bash robot/start.sh --nav
+# or from a workstation: bash tools/start_robot.sh start wheeltec@<robot-ip> --nav
+```
+
+The client should log `websocket up -> ws://<server-lan-ip>:8090/...` and the
+panel's fleet chip should turn green.
+
+## 3. Browser
+
+Open `http://<server-lan-ip>:8090/` on a machine on the same LAN. Access
+control is network trust plus the per-robot token; never expose the port to the
+internet.
+
+## 4. Troubleshooting
+
+| symptom | check |
+| --- | --- |
+| `curl` cannot connect | server and client on the same subnet? Docker container running (`docker compose ps`)? host firewall allows 8090? |
+| browser shows robot OFFLINE | robot's `WEBCTL_SERVER` uses the **server LAN IP**, not `127.0.0.1`; robot token matches `WEBCTL_ROBOTS`; client log shows the ws URL |
+| server IP changed | give the server host a DHCP reservation, or update `WEBCTL_SERVER` on the robot |
+| camera blank | `CAMERA_STREAM_URL`/`CAMERA_*` point at the robot's LAN IP port 8080 (see `docker.md`) |

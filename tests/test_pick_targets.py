@@ -9,7 +9,7 @@ from fastapi import HTTPException
 
 sys.path.insert(0, str(pathlib.Path(__file__).resolve().parents[1] / "backend"))
 
-from arm_server import (
+from arm.arm_server import (
     ArmController, CageIn, ExecutePickIn, PickPathIn, PoseIn,
     _cage_to_world, _verify_level_attitude, _verify_placement_attitude,
     decode_hardware_faults, plan_pick_path,
@@ -79,7 +79,7 @@ class PickTargetTests(unittest.TestCase):
                 return arm.snapshot()
             arm.move_pose_deg = Mock(side_effect=move)
             retract = ([{'kind': 'start', 'pose': start.model_dump()}], [], True, [])
-            with patch('arm_server._plan_retract_path', return_value=retract):
+            with patch('arm.arm_server._plan_retract_path', return_value=retract):
                 result = arm.execute_pick_place(ExecutePickIn(
                     target=target, home=start, cage=cage,
                 ))
@@ -171,7 +171,7 @@ class SavedPoseTests(unittest.TestCase):
     def test_save_pose_stores_and_recalls_tcp_pose(self):
         with tempfile.TemporaryDirectory() as tmp:
             poses_file = pathlib.Path(tmp) / "arm_poses.json"
-            with patch("arm_server.POSES_FILE", poses_file):
+            with patch("arm.arm_server.POSES_FILE", poses_file):
                 arm = ArmController(mock=True)
                 arm.connected = True
                 arm.joints_deg = [1, 2, 3, 4, 5, 6]

@@ -6,8 +6,12 @@
 # client process is alive but its transport thread is stuck pre-redial).
 # Client restart is motion-safe: SIGTERM path flushes zero velocity and
 # the setsid'd nav plane survives; navd resyncs mode on boot.
-ENVF="$HOME/robotctl/robotctl.env"
-LOG=/tmp/watchdog_vpn.log
+# WEBCTL_ENV_FILE / WEBCTL_NAV_DIR let an ephemeral run (robot/start.sh)
+# point us at its tmpfs env + code; default keeps the deployed layout.
+ENVF="${WEBCTL_ENV_FILE:-${WEBCTL_NAV_DIR:+$WEBCTL_NAV_DIR/robotctl.env}}"
+[ -n "$ENVF" ] || ENVF="$HOME/robotctl/robotctl.env"
+CLIENTDIR="${WEBCTL_NAV_DIR:-$HOME/robotctl}"
+LOG="${PACKTUG_LOG_DIR:-/tmp}/watchdog_vpn.log"
 # v3.7 (merge): superset parse from the teammate fork — handles quoted AND
 # unquoted WEBCTL_SERVER values (our old parse only matched the quoted form;
 # an unquoted line left the watchdog blind, which is how a robot bounces
@@ -36,14 +40,14 @@ if ok; then
   exit 0
 fi
 
-LAST=$(stat -c %Y /tmp/wdvpn.lastbounce 2>/dev/null || echo 0)
+LAST=$(stat -c %Y "${PACKTUG_LOG_DIR:-/tmp}/wdvpn.lastbounce" 2>/dev/null || echo 0)
 NOW=$(date +%s)
 if [ $((NOW - LAST)) -ge 240 ]; then
   echo "$(date '+%F %T') link still down — bouncing robotctl client" >> "$LOG"
-  touch /tmp/wdvpn.lastbounce
+  touch "${PACKTUG_LOG_DIR:-/tmp}/wdvpn.lastbounce"
   pkill -f '[c]lient\.py' 2>/dev/null
   pkill -f '[r]un_client' 2>/dev/null
   sleep 2
-  setsid bash -lc 'set -a; . ~/robotctl/robotctl.env; set +a; source /opt/ros/humble/setup.bash && python3 ~/robotctl/client.py >>/tmp/webctl-client.log 2>&1' </dev/null >/dev/null 2>&1 &
+  setsid bash -lc "set -a; . '$ENVF'; set +a; source /opt/ros/humble/setup.bash && python3 '$CLIENTDIR/client.py' >>'${PACKTUG_LOG_DIR:-/tmp}/webctl-client.log' 2>&1" </dev/null >/dev/null 2>&1 &
 fi
 exit 0

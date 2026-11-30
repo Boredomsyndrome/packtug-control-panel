@@ -168,3 +168,9 @@ Developer-only gates — not required to launch the Docker server:
 | ephemeral start-path audit | `python3 tools/check_ephemeral.py` |
 | ephemeral run harness | `python3 tests/test_ephemeral_run.py` |
 | panel + drive console build | `npm run build` at repo root |
+
+## License
+
+The project code is released under the [MIT License](LICENSE). The PackTug
+name and logo, third-party assets, and course materials are not covered by
+this license.

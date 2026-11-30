@@ -29,6 +29,8 @@
 #   --no-base --no-lidar --no-astra --no-camera --no-client   skip a function
 #   --watchdogs      supervise LiDAR + hub link in-process (replaces the cron
 #                    watchdog_lidar.sh / watchdog_vpn.sh); dies with stop
+#   --nav            start SLAM mapping after base+LiDAR (autonomy ready);
+#                    without it, navd is enabled but idle until 🗺 Map in the UI
 #   --in-place       run the code where it is (default: copy it into tmpfs)
 #   --maps DIR       write saved maps to DIR (persists! opt-in user data)
 #   PACKTUG_RUN=path override the run dir        PACKTUG_MAPS=dir same as --maps
@@ -42,6 +44,7 @@ ARM_IFACE=""
 IN_PLACE=0 PURGE=0 MAPS="${PACKTUG_MAPS:-}"
 SKIP_BASE=0 SKIP_LIDAR=0 SKIP_ASTRA=0 SKIP_CAMERA=0 SKIP_CLIENT=0
 WITH_WATCHDOGS=0
+START_NAV=0
 CMD=start LOGWanted="" LOGFollow=0
 NEED=""
 
@@ -54,6 +57,7 @@ for a in "$@"; do
     --in-place) IN_PLACE=1 ;;
     --purge)    PURGE=1 ;;
     --watchdogs) WITH_WATCHDOGS=1 ;;
+    --nav)       START_NAV=1 ;;
     --no-base)   SKIP_BASE=1 ;;
     --no-lidar)  SKIP_LIDAR=1 ;;
     --no-astra)  SKIP_ASTRA=1 ;;
@@ -244,7 +248,10 @@ do_start() {
   esac
   write_rosrc
 
-  if pgrep -f "$RUN/robot/" >/dev/null 2>&1; then
+  # Match only our runtime scripts. A bare "$RUN/robot/" also matches the
+  # SSH shell that invoked this start/stop (its command line contains that
+  # path), causing a false "earlier start" or a self-kill on stop.
+  if pgrep -f "$RUN/robot/(client[.]py|navd[.]py|camera_stream[.]py)" >/dev/null 2>&1; then
     echo "  (processes from an earlier start of this run dir are up — stopping them)"
     for u in watchdog client camera astra lidar base; do kill_unit "$u"; done
   fi
@@ -300,6 +307,17 @@ exec ros2 launch astra_camera astra.launch.xml"
   if enabled client; then
     write_launcher client "exec bash '$SRC/run_client.sh' ${ENVF:+"'$ENVF'"}"
     spawn client
+  fi
+
+  if [ "$START_NAV" = 1 ]; then
+    if [ -x "$SRC/navctl.sh" ] || [ -f "$SRC/navctl.sh" ]; then
+      echo "  nav:   starting SLAM mapping (autonomy ready)"
+      ROS_LOCALHOST_ONLY=1 WEBCTL_NAV_DIR="$SRC" WEBCTL_MAPS_DIR="$MAPS_DIR" \
+        PACKTUG_LOG_DIR="$RUN/logs" bash "$SRC/navctl.sh" map-on \
+        || echo "  nav:   mapping failed — use the 🗺 Map button and check $(logfile nav_map.log)"
+    else
+      echo "  nav:   skipped (no navctl.sh in $SRC)"
+    fi
   fi
 
   if [ "$WITH_WATCHDOGS" = 1 ]; then
@@ -419,8 +437,10 @@ do_stop() {
       bash "$src_navctl" stop >/dev/null 2>&1
   fi
   pkill -f "[w]ebctl_navctl_tf|[w]ebctl_navctl_ekf|[w]ebctl_scan_filter" 2>/dev/null
-  # Anything still running our code out of the run dir (navd, stragglers):
-  pkill -f "$RUN/robot/" 2>/dev/null
+  # Anything still running our code out of the run dir (navd, stragglers).
+  # Do NOT use a bare "$RUN/robot/": that matches the invoking SSH shell and
+  # kills the stop connection (observed as "Connection reset by peer").
+  pkill -f "$RUN/robot/(client[.]py|navd[.]py|camera_stream[.]py)" 2>/dev/null
   sleep 1
   rm -f "$RUN"/pids/*.pid 2>/dev/null
   do_status

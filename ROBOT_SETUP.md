@@ -157,6 +157,7 @@ On the robot itself (`scp -r robot/ …` — the copy never has to stay):
 
 ```bash
 bash robot/start.sh                  # base, LiDAR, ASTRA, D455 camera, client(+navd)
+bash robot/start.sh --nav            # + SLAM mapping, autonomy ready
 bash robot/start.sh --arm-link eth0  # + UGREEN→arm link, THIS BOOT ONLY (no NM profile)
 bash robot/start.sh --watchdogs      # + in-process LiDAR/hub supervision (no cron)
 bash robot/stop.sh --purge           # stop everything, delete the run dir

@@ -90,17 +90,23 @@ From the laptop (robot reachable over SSH; default target is
 `wheeltec@100.73.98.69`, pass `wheeltec@<robot-ip>` to override):
 
 ```bash
-bash tools/start_robot.sh start wheeltec@<robot-ip> [--env-file LOCAL]
+bash tools/start_robot.sh start wheeltec@<robot-ip> [--env-file LOCAL] [--nav]
 bash tools/start_robot.sh status|logs|stop|check wheeltec@<robot-ip>
 ```
 
 On the robot (repo copied there, e.g. `scp -r robot/ ...`):
 
 ```bash
-bash robot/start.sh [--arm-link eth0] [--watchdogs] [--maps DIR]
+bash robot/start.sh [--arm-link eth0] [--watchdogs] [--nav] [--maps DIR]
 bash robot/start.sh status|logs|check
 bash robot/stop.sh --purge
 ```
+
+`--nav` starts SLAM mapping after the client is connected, so the Autonomy
+panel is ready (mode `mapping`, pose live) immediately. Without it, navd is
+enabled but idle until you press **🗺 Map**; either way **📍 Save point** now
+waits for map TF instead of failing with "no pose yet", and auto-starts mapping
+if the nav plane is idle.
 
 `check` is a read-only audit: it prints PASS only when no repo code, systemd
 unit, crontab line, autostart entry, live process or `arm-link` profile would

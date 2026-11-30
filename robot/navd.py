@@ -94,7 +94,7 @@ class NavDaemon:
         self._amcl_rx = 0.0                 # monotonic ts of last /amcl_pose seen
         self._amcl_sub = None               # /amcl_pose listener (created once)
         os.makedirs(MAPS_DIR, exist_ok=True)
-        threading.Thread(target=self._resync_mode, daemon=True,
+        threading.Thread(target=self._resync_loop, daemon=True,
                          name="nav-resync").start()   # non-blocking: it shells out
         if not dry:                       # v3.6.2: pay the rclpy import + DDS
             threading.Thread(target=self._warm_node, daemon=True,
@@ -292,7 +292,7 @@ class NavDaemon:
         self._republish_initial_pose(m.get("align_pose") or [0.0, 0.0, 0.0])
         return True
 
-    def _await_pose(self, timeout=20.0):
+    def _await_pose(self, timeout=20.0, reason="route"):
         """Block (worker thread) until the TF map->base pose is live or the
         deadline passes. A route goal fired while AMCL has no pose would be
         accepted and then wander blind in the costmap frame."""
@@ -307,7 +307,7 @@ class NavDaemon:
                     log.info("nav: pose acquired after %.1fs", time.monotonic() - t0)
                 return True
             time.sleep(0.5)
-        log.warning("nav: no pose after %.0fs — refusing route", timeout)
+        log.warning("nav: no pose after %.0fs — refusing %s", timeout, reason)
         return False
 
     def _goal_cb(self, fut):
@@ -395,12 +395,35 @@ class NavDaemon:
         if self.dry:
             x, y, yaw, frame = 0.5, -0.5, 1.57, "map"
         else:
+            with self.lock:
+                mode = self.mode
+            # Recording is a mapping action: if the nav plane is idle, bring
+            # up SLAM rather than failing with "is nav/slam running?" — the
+            # browser's 📍 button is enabled only in mapping/localizing, so
+            # this mainly covers a direct API call and a just-pressed Map.
+            if mode == "off":
+                if not self._navctl(["map-on"], ok_mode="mapping", timeout=300):
+                    return
             pose, frame = self._pose_sample()
             if pose is None:
-                with self.lock:
-                    self.error = "record: no pose yet (is nav/slam running?)"
-                return
+                # SLAM has just started: map->odom TF can take a few seconds.
+                # _tf_stream also recycles the pre-SLAM tf2_echo after 10 s.
+                log.info("nav: record waiting for a map pose…")
+                if not self._await_pose(15.0, reason="record"):
+                    with self.lock:
+                        self.error = ("record: no pose yet — press 🗺 Map or "
+                                      "🎯 Nav, wait for x/y in the Autonomy header, "
+                                      "then save")
+                    return
+                pose, frame = self._pose_sample()
+                if pose is None:
+                    with self.lock:
+                        self.error = "record: pose disappeared before save"
+                    return
             x, y, yaw = pose
+            with self.lock:
+                if self.error and self.error.startswith("record:"):
+                    self.error = None
         with self.lock:
             self.record = {"rid": rid, "name": name, "x": round(x, 4),
                            "y": round(y, 4), "yaw": round(yaw, 4),
@@ -582,10 +605,13 @@ class NavDaemon:
             if self._tf_proc.poll() is None:
                 # A tf2_echo spawned before the TF tree existed logs one
                 # complaint then goes SILENT FOREVER (tf2_echo behavior).
-                # Recycle streams that stopped producing pose samples.
+                # Recycle streams that stopped producing pose samples. 10 s
+                # (not 120 s): after the user presses Map, SLAM needs a few
+                # seconds to publish map->odom; the pre-SLAM stream must be
+                # replaced quickly or the first "save point" sees no pose.
                 seen = self._tf_pose[1] if self._tf_pose else self._tf_started
-                if time.monotonic() - seen > 120.0:
-                    log.warning("tf stream silent >120s — recycling for respawn")
+                if time.monotonic() - seen > 10.0:
+                    log.warning("tf stream no pose for >10s — recycling for respawn")
                     # killpg: terminate() only reaped the `ros2 run` wrapper;
                     # the real tf2_echo binary orphaned out (23 zombies in
                     # one afternoon, DDS spam -> load 14). start_new_session
@@ -598,6 +624,7 @@ class NavDaemon:
                         except OSError:
                             pass
                     self._tf_proc = None
+                    self._tf_pose = None
                 else:
                     return
             else:
@@ -659,6 +686,12 @@ class NavDaemon:
             t = time.monotonic() * 0.1
             return ((0.5 * math.cos(t), 0.5 * math.sin(t), t % 6.2831853),
                     "map") if self.mode != "off" else (None, None)
+        # Don't spawn tf2_echo while the nav plane is idle: snapshot() samples
+        # pose at 1 Hz, and a stream that has no map frame would otherwise be
+        # recycled every 10 s, creating needless DDS/tf2_echo churn at boot.
+        with self.lock:
+            if self.mode == "off":
+                return None, None
         self._tf_stream()
         cached = self._tf_pose
         if cached and time.monotonic() - cached[1] < 4.0:
@@ -712,28 +745,50 @@ class NavDaemon:
         log.info("navctl %s -> %s", " ".join(args), out[-160:] or "ok")
         return True
 
-    def _resync_mode(self):
+    def _resync_loop(self):
+        """Keep navd's mode in sync with the setsid'd nav plane. The first
+        pass also heals map uploads; later passes are cheap (navctl status is
+        a pgrep). This matters for start.sh --nav: SLAM starts after the
+        client, so the one-shot startup resync would otherwise leave the UI
+        in 'off' until the user pressed Map again."""
+        if self.dry:
+            return
+        first = True
+        while True:
+            self._resync_mode(heal=first)
+            first = False
+            time.sleep(15.0)
+
+    def _resync_mode(self, heal=False):
         """Adopt the truth about the nav plane from the robot itself —
         a client restart must not report 'idle' while SLAM/Nav2 run on
         (they're setsid'd and outlive the client by design)."""
         if self.dry:
             return
+        with self.lock:
+            if self.mode == "route":
+                return                      # never override an active route
         try:
             r = subprocess.run(["bash", NAVCTL, "status"],
                                capture_output=True, text=True, timeout=15)
             st = (r.stdout or "").strip()
+            new = None
             if "localizing" in st:
-                self.mode = "localizing"
+                new = "localizing"
             elif "mapping" in st:
-                self.mode = "mapping"
-            if self.mode != "off":
-                log.info("nav resync: adopting mode=%s from robot", self.mode)
+                new = "mapping"
+            if new is not None:
+                with self.lock:
+                    if self.mode != "route":
+                        self.mode = new
+                log.info("nav resync: adopting mode=%s from robot", new)
         except Exception as e:
             log.debug("nav resync failed: %s", e)
-        try:
-            self._heal_uploads()
-        except Exception:
-            log.debug("map heal failed", exc_info=True)
+        if heal:
+            try:
+                self._heal_uploads()
+            except Exception:
+                log.debug("map heal failed", exc_info=True)
 
     def _nav_running(self):
         if self.dry:

@@ -15,6 +15,7 @@ the stock ROS 2 Humble image.
 
 ```bash
 bash ~/.../robot/start.sh          # start everything available
+bash ~/.../robot/start.sh --nav    # + SLAM mapping, autonomy ready
 bash ~/.../robot/start.sh status   # what is up (+ camera frame age)
 bash ~/.../robot/stop.sh --purge   # stop; delete the tmpfs run dir too
 bash ~/.../robot/start.sh check    # PASS/FAIL: does a reboot leave anything?
@@ -29,7 +30,7 @@ robot's whole ROS graph (base, LiDAR, scan filter, EKF, SLAM, Nav2, client) is
 local, and this avoids the wlan0/Tailscale FastDDS partitions that can hide a
 vendor node from Nav2. `--arm-link <iface>` gives the arm link for one boot
 (`ip` + `ethtool`, no profile); `--env-file` on `tools/start_robot.sh` keeps
-even the token off the disk. `--maps DIR` is the only opt-in persistence.
+even the token off the disk. `--maps DIR` is the only opt-in persistence. `--nav` starts SLAM after the client so the Autonomy page is ready; without it the Map button starts SLAM, and Save point waits for map TF instead of erroring.
 
 The older boot-persistent layout still ships (`start-all.sh` + crontab,
 `setup_camera_service.sh`, `setup_camera_watchdog.sh`, `setup_arm_link.sh`,
@@ -38,7 +39,7 @@ removes it, and `start.sh check` tells you whether any of it is on the machine.
 
 | file | function |
 | --- | --- |
-| `start.sh` | **the entrypoint**: ephemeral start/stop/status/logs/check for base + LiDAR + ASTRA + camera + client(+navd), optional in-process watchdogs |
+| `start.sh` | **the entrypoint**: ephemeral start/stop/status/logs/check for base + LiDAR + ASTRA + camera + client(+navd), optional in-process watchdogs, `--nav` starts SLAM mapping |
 | `stop.sh` | shorthand for `start.sh stop` |
 | `start-all.sh` | legacy bring-up for the cron/`@reboot` layout (kept for machines already installed that way) |
 | `client.py` | the ONE websocket uplink: telemetry, /scan, camera JPEG, cmd consume, nav mailbox. Run directly or via `run_client.sh` (sources ROS + env, used by `wheeltec-robotctl.service`) |

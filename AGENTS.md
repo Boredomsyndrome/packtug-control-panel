@@ -23,8 +23,9 @@
   It requires `wheeltec-webctl/.venv` and its local `.env`; bind `0.0.0.0:8090` or the robot cannot dial it over Tailscale.
 - Robot, ONE command, ephemeral (the default path — leaves nothing after reboot):
   `bash tools/start_robot.sh start [wheeltec@IP] [--env-file LOCAL]` from the Mac, or
-  `bash robot/start.sh` on the robot (`--arm-link eth0`, `--watchdogs`, `--no-camera`,
-  `status`, `logs`, `check`). Stop: `bash robot/stop.sh --purge`. Everything runs out of
+  `bash robot/start.sh` on the robot (`--arm-link eth0`, `--watchdogs`, `--nav`,
+  `--no-camera`, `status`, `logs`, `check`). `--nav` starts SLAM mapping after the
+  client; without it navd is enabled but idle until the UI Map button. Stop: `bash robot/stop.sh --purge`. Everything runs out of
   tmpfs (`/run/user/<uid>/packtug`): code copy, logs, pidfiles, ROS logs, maps, lock.
   No systemd unit, no crontab, no autostart, no NetworkManager profile.
 - Ephemeral invariants are machine-checked: `python3 tools/check_ephemeral.py`
@@ -141,4 +142,5 @@
   (the vendor base node was invisible to Nav2 while `/scan` was fine). Do not
   remove it unless an external ROS consumer is added on the same graph; if one
   is, set the same env for base/lidar/client/navctl/camera and reboot clean.
+- Nav/Autonomy: `--nav` (or the UI 🗺 Map button) starts SLAM; 📍 Save point now waits up to 15s for map TF and recycles a pre-SLAM tf2_echo, and auto-starts mapping if the nav plane is idle. A route still needs a saved map (`stack-on`).
 - Hardware verification is manual; there is no automated arm, vision, or camera test suite. Always keep the workspace clear and a hand on the power switch.

@@ -113,7 +113,7 @@ GET  /api/robot/<id>/maps/<name>.<pgm|yaml>
 |---|---|---|
 | map_on / map_off / map_save | name | slam_toolbox vendor bring-up / save pgm+yaml / stop |
 | nav_on | map (+align?) | vendor Nav2 bringup (AMCL+costmaps+waypoint_follower) |
-| record | name | store current pose as waypoint |
+| record | name | store current pose as waypoint; waits up to 15 s for map TF, recycles a pre-SLAM `tf2_echo`, and auto-starts mapping if the nav plane is idle |
 | route | waypoints:[names] | `/follow_waypoints` goal — **the only motion** |
 | align | point | `/initialpose` from waypoint (AMCL kick) |
 | nav_cancel / nav_off | — | cancel goal / cancel+stop stack |

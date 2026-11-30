@@ -7,10 +7,8 @@ container, state in the `webctl-data` volume. Secrets in `.env.server`
 
 ```
 URL                                      What
-http://127.0.0.1:8090                    localhost
-http://<server-ip>:8090                LAN
-https://<your-domain>:8443      WAN via Caddy (see SETUP.md §VPN/HTTPS — pending port-forward)
-http://<tailscale-ip>:8090               robot's planned VPN path
+http://127.0.0.1:8090                    localhost (on the server host)
+http://<server-lan-ip>:8090               LAN — the only supported deployment
 ```
 
 Everything is JSON `{"ok": true|false, ...}` unless stated otherwise.
@@ -18,21 +16,21 @@ Two **separate** credential systems that never mix:
 
 | Who | Credential | Sent as |
 |---|---|---|
-| Browser / operator | *(none — v3.2)* | no login; access control = network (VPN/LAN) |
+| Browser / operator | *(none — v3.2)* | no login; access control = trusted LAN |
 | Robot | its `id:token` from `WEBCTL_ROBOTS` | HTTP Basic (username = id); ws via `?token=` |
 
 Robot ids: `[A-Za-z0-9_-]{1,32}`. Empty token = dev-open (never do that in
-this `.env`). Unknown id → 404/4404, bad creds → 401/4401, a second server
+this `.env.server`). Unknown id → 404/4404, bad creds → 401/4401, a second server
 process → 503/4503 (single-owner flock).
 
 ---
 
 ## 1. Browser / operator API
 
-All requests need Basic auth. Example fleet read:
+Robot-facing requests use Basic auth, browser `/api/robot*` is unauthenticated on the trusted LAN. Example fleet read:
 
 ```bash
-curl -u comet:*** http://127.0.0.1:8090/api/robot
+curl http://<server-lan-ip>:8090/api/robot
 ```
 
 ### `GET /api/robot`
@@ -57,8 +55,8 @@ curl -u comet:*** http://127.0.0.1:8090/api/robot
 `"clamped": true|false`. A fresh cmd also **unlatches estop**.
 
 ```bash
-curl -u comet:*** -H 'Content-Type: application/json' \
-     -d '{"vx":0.25,"wz":0.1}' http://127.0.0.1:8090/api/robot/s2000-1/cmd
+curl -H 'Content-Type: application/json' \
+     -d '{"vx":0.25,"wz":0.1}' http://<server-lan-ip>:8090/api/robot/s2000-1/cmd
 ```
 
 ### `POST /api/robot/<id>/stop`
@@ -179,21 +177,22 @@ ros2 topic pub /cmd_vel geometry_msgs/msg/Twist "{linear: {x: 0.1}}" -r 10   # b
 ## 5. Ops quick reference (the server)
 
 ```bash
-tmux attach -t webctl                                   # watch server log
-tmux new-session -d -s webctl "cd ~/wheeltec-webctl && \
-  bash backend/run_server.sh 0.0.0.0 8090 2>&1 | tee -a .logs/server-8090.log"
-bash tools/e2e_prod_check.sh    # loopback dry-robot drives through the LIVE instance
-curl -u comet:*** http://127.0.0.1:8090/api/robot     # fleet
+docker compose ps                 # one webctl container, health "healthy"
+docker compose logs -f webctl     # follow the ASGI/WS log
+curl -s http://<server-lan-ip>:8090/api/health
+curl -s http://<server-lan-ip>:8090/api/robot   # fleet
 ```
 
-Register another robot: append `,<id>:<token>` to `WEBCTL_ROBOTS` in `.env`,
-restart the tmux session, point a client at it — the fleet is data, not code.
+Register another robot: append `,<id>:<token>` to `WEBCTL_ROBOTS` in
+`.env.server`, run `docker compose up -d` to recreate the container, and point
+a client at `http://<server-lan-ip>:8090` — the fleet is data, not code.
 
 ## 6. Autonomy (v3.3) — quick reference
 
 Full design: `docs/NAV.md`. Robot-side stack is opt-in via `WEBCTL_NAV=1`
-in `~/robotctl/robotctl.env` (deploy_robot.py flips it); navd is inert
-and launches NOTHING until a browser action arrives.
+in the robot env (`~/.config/wheeltec-robotctl.env`, or the `--env-file` given
+to `start.sh`); navd is inert and launches NOTHING until a browser action
+arrives.
 
 - `GET  /api/robot/<id>/nav` → `{mode, nav, waypoints{name:{x,y,yaw}}, maps[]}`
 - `POST /api/robot/<id>/nav` `{action, name?, map?, waypoints?[]}` —

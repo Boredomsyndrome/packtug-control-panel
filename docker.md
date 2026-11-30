@@ -18,7 +18,8 @@ include the client at all).
 
 ## 1. Prerequisites (server)
 
-- Docker Engine + Docker Compose v2 (`docker compose version`)
+- Docker Engine + Docker Compose v2 (`docker compose version`); on a Linux
+  host, `curl -fsSL https://get.docker.com | sh` installs both.
 - This repo checked out on the server at the tag/branch you want to deploy
 - **Node is not required on the host.** The Dockerfile's `web` stage runs
   `npm ci && npm run build` and copies the result into the Python image; the

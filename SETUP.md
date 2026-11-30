@@ -1,11 +1,9 @@
 # PackTug control panel — Setup Guide (zero → fleet driving)
 
-> **Production deployments run the hub on a dedicated server, not the
-> laptop** — containerized via docker compose (see `docker.md`). uvicorn
-> ASGI `0.0.0.0:8090`, secrets in `.env.server`. Live endpoints + full
-> wire reference: **`docs/API.md`**. Robot/browser reachability over
-> VPN/HTTPS: **`docs/ACCESS.md`**. The laptop-as-server flow below
-> remains valid as the LAN/dev workflow.
+> **The server is launched with Docker** — `docker compose up -d --build`
+> (see `docker.md`). uvicorn ASGI `0.0.0.0:8090`, secrets in `.env.server`.
+> Live endpoints + full wire reference: **`docs/API.md`**. LAN/port setup:
+> **`docs/ACCESS.md`**.
 
 > **Current default is ephemeral:** `README.md` → *Run the robot* and
 > `ROBOT_SETUP.md` §5a use `tools/start_robot.sh` / `robot/start.sh` (tmpfs,
@@ -13,7 +11,7 @@
 > the robot described in §2 still works, but it survives reboots and must be
 > removed with `robot/teardown.sh`.
 
-One ordered procedure: laptop server first, robots second, verify, drive.
+One ordered procedure: server first, robots second, verify, drive.
 Architecture background → `README.md`; exhaustive robot-side detail
 (power safety, factory recovery, ROS2 checks) → `ROBOT_SETUP.md`.
 
@@ -22,33 +20,40 @@ copy-pasteable. Two machines involved:
 
 | | runs | address |
 |---|---|---|
-| **Laptop** (control PC) | FastAPI hub (the ONLY server) | `:8000` on the shared WiFi |
+| **Server host** (Docker) | FastAPI hub (the ONLY server) | `:8090` on the shared network |
 | **Each robot** | ROS2 base driver + `robot/client.py` | nothing — it calls OUT |
 
-Both must end up on the SAME WiFi: either your router's LAN, or the **laptop's
-own hotspot** (recommended for school demos — no internet needed, GNOME
-hotspots always give the laptop `10.42.0.1`).
+Both must end up on the SAME LAN/Wi-Fi: your router's LAN, or the **server
+host's hotspot** (for school demos — no internet needed; GNOME hotspots give
+the host `10.42.0.1`).
 
 ---
 
-## Part 1 — Laptop server
+## Part 1 — Server (Docker)
 
-### 1.1 Install (once)
+### 1.1 Install Docker and launch (once)
+
+Install Docker Engine + Compose v2 (Docker Desktop on Mac/Windows; on a Linux
+host: `curl -fsSL https://get.docker.com | sh`), then:
 
 ```bash
-cd ~/packtug-control-panel
-python3 -m venv .venv && source .venv/bin/activate
-pip install -r backend/requirements.txt
-npm ci && npm run build                                # node >= 18
+cd packtug-control-panel     # wherever you checked out the repo
+docker compose version      # must report v2
 cp .env.example .env.server && chmod 600 .env.server
+docker compose up -d --build
+docker compose ps
 ```
+
+Python and Node are **not** required on the host: the Docker build installs the
+backend deps and compiles the SPA in a Node stage. The image is mock-arm by
+default; a real Ned1 needs a derived image (see `docker.md`).
 
 ### 1.2 Register the fleet in `.env.server`
 
 Generate one random token per robot:
 
 ```bash
-python3 -c "import secrets; print(secrets.token_urlsafe(24))"
+openssl rand -hex 24
 ```
 
 ```ini
@@ -57,7 +62,7 @@ WEBCTL_ROBOTS="s2000-1:<tokenA>,s2000-2:<tokenB>"   # id:token, comma-separated
 MAX_LIN=0.5            # m/s hard clamp (server-side, always)
 MAX_ROT=0.7            # rad/s hard clamp
 CMD_TIMEOUT=0.5        # held cmd older than this -> zero served
-# v3.2: browser password removed — network trust (VPN/LAN) only.
+# v3.2: browser password removed — network trust (LAN) only.
 ```
 
 Keep the token list handy — each robot gets exactly one `id:token` pair.
@@ -65,33 +70,32 @@ Keep the token list handy — each robot gets exactly one `id:token` pair.
 ### 1.3 Self-test before touching hardware
 
 ```bash
-.venv/bin/python -u tools/integration_test.py
-# ... must print: RESULT: ALL CHECKS PASSED  (35 checks, self-cleaning)
-bash tools/prod_smoke_test.sh        # optional: production launcher 8/8
+curl -s http://127.0.0.1:8090/api/health     # {"status":"ok",...}
+docker inspect --format '{{.State.Health.Status}}' webctl   # healthy
+docker compose ps
 ```
+
+Developer-only test suites (require a local Python env, not needed to launch
+the Docker server): `tools/integration_test.py`, `tests/`.
 
 ### 1.4 Decide the shared network, note the server IP
 
-* **Laptop hotspot (backup):** turn it on; robots join it like any WiFi;
-  server address is `http://10.42.0.1:8000` (KDE/other hotspots: check `ip a`).
-* **Router LAN (home wifi):** give the laptop a **DHCP reservation** in the router
-  so its address never changes → that's `WEBCTL_SERVER` for all robots.
+* **Server host hotspot (backup):** turn it on; robots join it like any WiFi;
+  server address is `http://10.42.0.1:8090` (other hotspots: check `ip a`).
+* **Router LAN (home wifi):** give the server host a **DHCP reservation** in the
+  router so its address never changes → that's `WEBCTL_SERVER` for all robots.
 
-### 1.5 Run the server (exactly ONE process)
+### 1.5 Keep exactly ONE server container
 
 ```bash
-tmux new -s webctl -d 'bash backend/run_server.sh 0.0.0.0 8000'
-tmux attach -t webctl          # Ctrl-b d to detach;  tmux kill-session -t webctl to stop
+docker compose ps              # one webctl container, health "healthy"
+docker compose logs -f webctl  # follow the ASGI/WS log
+docker compose down            # stop (the webctl-data volume survives)
 ```
 
-`run_server.sh` boots the ASGI app on uvicorn — that's the WebSocket mode:
-ms-latency command push and the low-latency camera stream. Plain
-`runserver`/gunicorn WSGI still boots as an HTTP-only fallback (robots
-auto-negotiate down to long-poll; camera falls back to the `/cam` MJPEG
-relay) — good for debugging, laggier on video.
-
-The `.server.lock` flock makes any second server answer 503 — that's a
-feature, kill the old one instead of running two.
+`docker compose up -d --build` starts the ASGI app on uvicorn — the WebSocket
+mode with low-latency commands/camera. The single-container/flock design means a
+second server answers 503: keep one container instead of running two.
 
 ---
 
@@ -106,16 +110,17 @@ of the ground/cable until first drive. Release e-stop only when ready.
 
 ### 2.2 Get onto the shell (first time only, via the factory hotspot)
 
-Join hotspot `WHEELTEC_CAR_…` from the laptop (password per kit manual,
+Join hotspot `WHEELTEC_CAR_…` from a workstation (password per kit manual,
 often `dongguan`), then `ssh wheeltec@192.168.0.100`. Later visits:
-`ssh wheeltec@<robot's-new-WiFi-IP>`.
+`ssh wheeltec@<robot-ip>`.
 
 ```bash
-# copy the project onto the robot (from the laptop, over whichever link works)
-scp -r ~/packtug-control-panel wheeltec@192.168.0.100:~/   # first time via AP
+# Install: copy only robot/ (never .env.server/.env/secrets) onto the robot
+ssh wheeltec@192.168.0.100 'mkdir -p ~/packtug-control-panel'   # first time via AP
+scp -r ~/packtug-control-panel/robot wheeltec@192.168.0.100:~/packtug-control-panel/
 # or, after it's on the LAN once:
-rsync -a --exclude .venv --exclude node_modules --exclude .logs \
-      ~/packtug-control-panel/ wheeltec@<robot-ip>:~/packtug-control-panel/
+ssh wheeltec@<robot-ip> 'mkdir -p ~/packtug-control-panel'
+rsync -a ~/packtug-control-panel/robot/ wheeltec@<robot-ip>:~/packtug-control-panel/robot/
 ```
 
 ### 2.3 Hotspot OFF → join the server WiFi (persists across reboots)
@@ -142,7 +147,7 @@ ros2 topic echo /PowerVoltage --once      # a voltage prints => MCU link OK
 Autostart this on boot too (ROBOT_SETUP.md §4/§5); the client retries
 forever, so start order never matters.
 
-### 2.5 Run the robot client (once) — ZERO installs on the robot
+### 2.5 Start the robot stack (once) — ZERO installs on the robot
 
 **The robot has no internet access, so nothing is ever apt/pip-installed on
 it.** `client.py` runs on the Python 3 standard library alone (its
@@ -151,21 +156,22 @@ from the WHEELTEC image. Copying the folder in 2.2 was the entire deploy.
 
 ```bash
 mkdir -p ~/.config
-cp ~/robotctl/robotctl.env.example ~/.config/wheeltec-robotctl.env
+cp ~/packtug-control-panel/robot/robotctl.env.example ~/.config/wheeltec-robotctl.env
 chmod 600 ~/.config/wheeltec-robotctl.env
 nano ~/.config/wheeltec-robotctl.env     # the values that matter:
-#   WEBCTL_SERVER=http://10.42.0.1:8000    laptop from 1.4 (hotspot example)
-#   WEBCTL_ROBOT_ID=s2000-1                must match a WEBCTL_ROBOTS entry
-#   WEBCTL_ROBOT_TOKEN=<tha…ken>         # ...and its token
-#   WEBCTL_WATCHDOG=1.0                    no contact this long -> motors zero
-#   WEBCTL_CAM_MODE=auto                   camera per ROBOT_SETUP.md §6 (optional)
-tmux new -s robotctl 'bash ~/robotctl/run_client.sh'
-# want: websocket up -> ws://<server>/ws/robotctl/s2000-1
+#   WEBCTL_SERVER=http://<server-lan-ip>:8090  server host from 1.4
+#   WEBCTL_ROBOT_ID=s2000-1                    must match a WEBCTL_ROBOTS entry
+#   WEBCTL_ROBOT_TOKEN=<token>                 ...and its token
+#   WEBCTL_WATCHDOG=1.0                        no contact this long -> motors zero
+#   WEBCTL_CAM_MODE=auto                       camera per ROBOT_SETUP.md §6 (optional)
+# Start (from the repo copy on the robot):
+bash ~/packtug-control-panel/robot/start.sh --nav
+# want: websocket up -> ws://<server-lan-ip>:8090/ws/robotctl/s2000-1
 ```
 
-`run_client.sh` also sources ROS env (nothing installed). Boot autostart
-without touching the system: desktop autostart entry per ROBOT_SETUP.md §5;
-an optional systemd unit ships in `robotctl/` if you want it anyway.
+`start.sh` copies the code to tmpfs and runs every unit; nothing is installed.
+The legacy `~/robotctl/run_client.sh` + autostart/systemd layout is only for
+old persistent installs (see `ROBOT_SETUP.md` §10).
 
 ---
 
@@ -174,11 +180,11 @@ an optional systemd unit ships in `robotctl/` if you want it anyway.
 1. On the robot, confirm the link itself:
 
    ```bash
-   curl -su "s2000-1:<tokenA>" "http://<server>:8000/robotctl/s2000-1/cmd?wait=0"
+   curl -su "s2000-1:<tokenA>" "http://<server-lan-ip>:8090/robotctl/s2000-1/cmd?wait=0"
    # {"ok": true, "vx": 0.0, ...} = robot reaches server
    ```
 
-2. Open `http://<server>:8000` in a browser (phone on same WiFi works too).
+2. Open `http://<server-lan-ip>:8090` in a browser (phone on same LAN works too).
    The robot's chip turns **green ≤ 2 s**, transport shows `ws`, battery
    voltage appears.
 3. Wheels in the air → press ▲ → wheel spins → release → stops within ~0.5 s.
@@ -197,12 +203,12 @@ green before packing (README §C).
 
 | symptom | fix |
 |---|---|
-| chip stays red / OFFLINE | client log (`tmux attach -t robotctl`) → connection refused = wrong `WEBCTL_SERVER`/server down; 401 / ws handshake refused = token mismatch vs `.env` |
-| joined WiFi but no IP | router DHCP/captive portal — school WiFi unsupported; use laptop hotspot |
+| chip stays red / OFFLINE | `bash robot/start.sh logs client` → connection refused = wrong `WEBCTL_SERVER`/server down; 401 / ws handshake refused = token mismatch vs `.env.server` |
+| joined WiFi but no IP | router DHCP/captive portal — use the server host's hotspot or a normal LAN |
 | drives ~1 s then stops | browser tab unfocused/hidden → heartbeat stopped (safety feature, focus the tab) |
 | UI drives, motors silent | base driver (§2.4) not running, or MCU serial down (`ls -l /dev/wheeltec_controller*`) |
 | camera "unavailable" | no source resolved on that robot (`WEBCTL_CAM_MODE`, client log lists ros/cv2/mjpeg attempts) — driving unaffected |
-| 503 "does not own" | two server processes; keep one (`tmux ls`, kill extras) |
+| 503 "does not own" | two server containers/processes; keep one (`docker compose ps`, stop extras) |
 
 ## Reverting / starting over
 
